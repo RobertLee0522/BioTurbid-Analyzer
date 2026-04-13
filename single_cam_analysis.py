@@ -1006,36 +1006,57 @@ class SingleCamAnalysisApp(QMainWindow):
 
     # ───────────────── 顏色語意分析 ─────────────────────────────
 
-    def analyze_color(self, stats: dict) -> tuple[str, str]:
+    def analyze_color(self, stats: dict) -> tuple[str, str, str]:
         r, g, b = stats['R'], stats['G'], stats['B']
         h, s, l = stats['H'], stats['S'], stats['L']
 
         hex_color = "#{:02X}{:02X}{:02X}".format(int(r), int(g), int(b))
 
-        # 色調名稱
-        if   h < 30 or h >= 330: hue_name = "紅"
-        elif h < 90:              hue_name = "黃"
-        elif h < 150:             hue_name = "綠"
-        elif h < 210:             hue_name = "青"
-        elif h < 270:             hue_name = "藍"
-        else:                     hue_name = "紫"
+        # ── 色調名稱 (Hue) ──
+        if h < 30 or h >= 330: 
+            hue_zh, hue_en = "紅", "Red"
+        elif h < 90:
+            hue_zh, hue_en = "黃", "Yellow"
+        elif h < 150:
+            hue_zh, hue_en = "綠", "Green"
+        elif h < 210:
+            hue_zh, hue_en = "青", "Cyan"
+        elif h < 270:
+            hue_zh, hue_en = "藍", "Blue"
+        else:
+            hue_zh, hue_en = "紫", "Purple"
 
-        # 飽和度描述
-        if   s < 8:  sat_desc = "無彩"
-        elif s < 25: sat_desc = "低飽和"
-        elif s < 50: sat_desc = "柔和"
-        else:        sat_desc = "鮮豔"
+        # ── 飽和度描述 (Saturation) ──
+        if s < 8:
+            sat_zh, sat_en = "無彩", "Gray"
+        elif s < 25:
+            sat_zh, sat_en = "低飽和", "Muted"
+        elif s < 50:
+            sat_zh, sat_en = "柔和", "Soft"
+        else:
+            sat_zh, sat_en = "鮮豔", "Vivid"
 
-        # 亮度描述
-        if   l < 20: light_desc = "極暗"
-        elif l < 40: light_desc = "偏暗"
-        elif l < 65: light_desc = "中等"
-        elif l < 80: light_desc = "偏亮"
-        else:        light_desc = "極亮"
+        # ── 亮度描述 (Luminance) ──
+        if l < 20:
+            light_zh, light_en = "極暗", "Very Dark"
+        elif l < 40:
+            light_zh, light_en = "偏暗", "Dark"
+        elif l < 65:
+            light_zh, light_en = "中等", "Medium"
+        elif l < 80:
+            light_zh, light_en = "偏亮", "Bright"
+        else:
+            light_zh, light_en = "極亮", "Very Bright"
 
-        # 無彩色時不顯示色調
-        desc = f"{hue_name} / {sat_desc} / {light_desc}" if s >= 8 else f"{sat_desc} / {light_desc}"
-        return hex_color, desc
+        # 組合描述
+        if s >= 8:
+            desc_zh = f"{hue_zh} / {sat_zh} / {light_zh}"
+            desc_en = f"{hue_en} / {sat_en} / {light_en}"
+        else:
+            desc_zh = f"{sat_zh} / {light_zh}"
+            desc_en = f"{sat_en} / {light_en}"
+
+        return hex_color, desc_zh, desc_en
 
     def make_bar(self, value: float, max_val: float = 100, width: int = 10) -> str:
         filled = max(0, min(width, int(value / max_val * width)))
@@ -1044,13 +1065,41 @@ class SingleCamAnalysisApp(QMainWindow):
     # ───────────────── UI 更新 ───────────────────────────────────
 
     def update_ui(self, bgr_img: np.ndarray, stats: dict):
-        # 保存最新幀（截圖用，BGR 原始尺寸）
+        # ── 在影像上繪製數據標籤 (Real-time Overlay) ──
+        h_img, w_img = bgr_img.shape[:2]
+        overlay = bgr_img.copy()
+        
+        hex_color, desc_zh, desc_en = self.analyze_color(stats)
+        ts_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        
+        # 圖片上使用英文描述，避免中文變問號
+        text_lines = [
+            f"TIME: {ts_str}",
+            f"INTENSITY: {stats['Intensity']:.1f}",
+            f"RGB: ({int(stats['R'])}, {int(stats['G'])}, {int(stats['B'])})",
+            f"HSL: ({stats['H']:.0f}, {stats['S']:.1f}%, {stats['L']:.1f}%)",
+            f"DESC: {desc_en}"
+        ]
+        
+        font_scale = max(0.5, w_img / 1600.0)
+        thick      = 1 if w_img < 800 else 2
+        line_h     = int(30 * (w_img / 1280.0 + 0.6))
+        rect_w     = int(350 * (w_img / 1280.0 + 0.6))
+        rect_h     = len(text_lines) * line_h + 15
+        
+        cv2.rectangle(overlay, (0, 0), (rect_w, rect_h), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.45, bgr_img, 0.55, 0, bgr_img)
+        
+        for i, line in enumerate(text_lines):
+            cv2.putText(bgr_img, line, (15, 30 + i * line_h), 
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thick, cv2.LINE_AA)
+
+        # 保存包含標籤的最新幀
         self._latest_frame = bgr_img.copy()
 
-        # ── 主色塊 ──────────────────────────────────────────────
-        hex_color, color_desc = self.analyze_color(stats)
+        # ── 主色塊 (UI 面板，支援中文) ──
         text_color = "#000000" if stats['L'] > 55 else "#FFFFFF"
-        self.lbl_main.setText(f"{hex_color}   {color_desc}")
+        self.lbl_main.setText(f"{hex_color}   {desc_zh}")
         self.lbl_main.setStyleSheet(f"""
             font-size: 17px; font-weight: bold; padding: 8px;
             border: 1px solid #444;
