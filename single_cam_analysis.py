@@ -20,7 +20,8 @@ logging.getLogger('').addHandler(console)
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QGroupBox, QSpinBox, QMessageBox,
-    QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton
+    QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton,
+    QCheckBox                                          # ← 新增
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint
 from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
@@ -37,18 +38,12 @@ class CameraThread(QThread):
         self.running = True
         self.target_fps = 30
 
-        # ROI 設定 (include 模式)
-        self.roi_x = 0
-        self.roi_y = 0
-        self.roi_w = 9999
-        self.roi_h = 9999
+        self.roi_x = 0; self.roi_y = 0
+        self.roi_w = 9999; self.roi_h = 9999
         self.apply_roi_flag = False
 
-        # Exclude ROI 設定
-        self.excl_x = 0
-        self.excl_y = 0
-        self.excl_w = 0
-        self.excl_h = 0
+        self.excl_x = 0; self.excl_y = 0
+        self.excl_w = 0; self.excl_h = 0
         self.apply_excl_flag = False
 
     def set_roi(self, x, y, w, h, apply_flag):
@@ -82,7 +77,6 @@ class CameraThread(QThread):
             fail_count = 0
             h_orig, w_orig = frame_bgr.shape[:2]
 
-            # ── Include ROI ──
             if self.apply_roi_flag:
                 x1 = max(0, min(self.roi_x, w_orig - 1))
                 y1 = max(0, min(self.roi_y, h_orig - 1))
@@ -92,7 +86,6 @@ class CameraThread(QThread):
             else:
                 proc_bgr = frame_bgr
 
-            # ── Exclude ROI (mask out region) ──
             if self.apply_excl_flag and self.excl_w > 0 and self.excl_h > 0:
                 ph, pw = proc_bgr.shape[:2]
                 mask = np.ones((ph, pw), dtype=bool)
@@ -102,8 +95,7 @@ class CameraThread(QThread):
                 ey2 = min(ph, self.excl_y + self.excl_h)
                 mask[ey1:ey2, ex1:ex2] = False
 
-                # 計算排除區域外的統計
-                pixels = proc_bgr[mask]              # shape: (N, 3)
+                pixels = proc_bgr[mask]
                 if len(pixels) == 0:
                     pixels = proc_bgr.reshape(-1, 3)
 
@@ -154,27 +146,20 @@ class CameraThread(QThread):
 # ─────────────────────  ROIDrawLabel  ──────────────────────────
 
 class ROIDrawLabel(QLabel):
-    """
-    mode = 'include'  → 綠色框，框選計算區域
-    mode = 'exclude'  → 紅色框，框選排除區域
-    """
-    roi_selected = pyqtSignal(int, int, int, int, str)   # x, y, w, h, mode
+    roi_selected = pyqtSignal(int, int, int, int, str)
 
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)
         self.drawing = False
-        self.mode = "include"          # 'include' | 'exclude'
+        self.mode = "include"
         self.start_pt = QPoint()
         self.end_pt   = QPoint()
         self.image_width  = 0
         self.image_height = 0
         self.pixmap_size   = QSize(0, 0)
         self.pixmap_offset = QPoint(0, 0)
-
-        # 目前已套用的框（顯示用）
-        self.active_include_rect = None   # QRect in label coords, or None
+        self.active_include_rect = None
         self.active_exclude_rect = None
-
         self.setMouseTracking(True)
 
     def set_mode(self, mode: str):
@@ -198,7 +183,6 @@ class ROIDrawLabel(QLabel):
         super().resizeEvent(ev)
         self._update_geometry()
 
-    # ── mouse ──
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.drawing  = True
@@ -238,7 +222,6 @@ class ROIDrawLabel(QLabel):
         orig_w = int((x2 - x1) * scale_x)
         orig_h = int((y2 - y1) * scale_y)
 
-        # 記錄顯示框
         label_rect = QRect(
             self.pixmap_offset.x() + x1,
             self.pixmap_offset.y() + y1,
@@ -263,24 +246,21 @@ class ROIDrawLabel(QLabel):
         super().paintEvent(event)
         painter = QPainter(self)
 
-        # 已套用的 include 框
         if self.active_include_rect:
             pen = QPen(QColor(0, 220, 0), 2, Qt.SolidLine)
             painter.setPen(pen)
             painter.setBrush(QBrush(QColor(0, 220, 0, 25)))
             painter.drawRect(self.active_include_rect)
 
-        # 已套用的 exclude 框
         if self.active_exclude_rect:
             pen = QPen(QColor(255, 60, 60), 2, Qt.DashLine)
             painter.setPen(pen)
             painter.setBrush(QBrush(QColor(255, 0, 0, 40)))
             painter.drawRect(self.active_exclude_rect)
 
-        # 正在拖曳中的框
         if self.drawing:
             color = QColor(0, 220, 0) if self.mode == "include" else QColor(255, 60, 60)
-            style  = Qt.SolidLine          if self.mode == "include" else Qt.DashLine
+            style  = Qt.SolidLine    if self.mode == "include" else Qt.DashLine
             pen = QPen(color, 2, style)
             painter.setPen(pen)
             painter.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 30)))
@@ -302,16 +282,16 @@ class SingleCamAnalysisApp(QMainWindow):
         self._last_frame_time = 0.0
         self.roi_applied   = False
         self.excl_applied  = False
-        self.excl_x = 0
-        self.excl_y = 0
-        self.excl_w = 0
-        self.excl_h = 0
+        self.excl_x = 0; self.excl_y = 0
+        self.excl_w = 0; self.excl_h = 0
 
         # 記錄狀態
-        self._recording    = False
-        self._csv_file     = None
-        self._csv_writer   = None
-        self._record_count = 0
+        self._recording      = False
+        self._csv_file       = None
+        self._csv_writer     = None
+        self._record_count   = 0
+        self._screenshot_dir = ""          # ← 截圖子資料夾路徑
+        self._latest_frame   = None        # ← 保存最新一幀（供截圖用）
 
         self._setup_ui()
 
@@ -328,7 +308,6 @@ class SingleCamAnalysisApp(QMainWindow):
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
 
-        # ── 左側面板 ──
         left_panel = QWidget()
         left_panel.setFixedWidth(360)
         left_layout = QVBoxLayout(left_panel)
@@ -341,11 +320,9 @@ class SingleCamAnalysisApp(QMainWindow):
         left_layout.addWidget(self._build_record_group())
         left_layout.addStretch()
 
-        # ── 右側影像 ──
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
 
-        # 模式提示
         self.lbl_mode_hint = QLabel("🟢 模式：框選納入 (Include)")
         self.lbl_mode_hint.setStyleSheet("color: #00DC00; font-size: 13px; padding: 2px 6px;")
         right_layout.addWidget(self.lbl_mode_hint)
@@ -377,6 +354,19 @@ class SingleCamAnalysisApp(QMainWindow):
         row.addWidget(self.combo_cams, 1)
         row.addWidget(self.btn_scan)
 
+        # 解析度選單
+        res_row = QHBoxLayout()
+        res_row.addWidget(QLabel("解析度:"))
+        self.combo_res = QComboBox()
+        self.combo_res.setEnabled(False)
+        self.combo_res.setToolTip("連線後自動填入相機支援的解析度")
+        res_row.addWidget(self.combo_res, 1)
+        self.btn_apply_res = QPushButton("套用")
+        self.btn_apply_res.setFixedWidth(50)
+        self.btn_apply_res.setEnabled(False)
+        self.btn_apply_res.clicked.connect(self.apply_resolution)
+        res_row.addWidget(self.btn_apply_res)
+
         self.btn_open  = QPushButton("連線選定相機")
         self.btn_open.clicked.connect(self.open_camera)
         self.btn_start = QPushButton("開始讀取")
@@ -384,6 +374,7 @@ class SingleCamAnalysisApp(QMainWindow):
         self.btn_start.clicked.connect(self.toggle_stream)
 
         lay.addLayout(row)
+        lay.addLayout(res_row)
         lay.addWidget(self.btn_open)
         lay.addWidget(self.btn_start)
         return grp
@@ -458,7 +449,6 @@ class SingleCamAnalysisApp(QMainWindow):
         grp = self._grp("ROI 設定（拖曳畫面選取）")
         lay = QVBoxLayout(grp)
 
-        # 模式選擇
         mode_layout = QHBoxLayout()
         mode_layout.addWidget(QLabel("拖曳模式:"))
         self.radio_include = QRadioButton("納入 ▶ 只算框內")
@@ -474,7 +464,6 @@ class SingleCamAnalysisApp(QMainWindow):
         sep = QFrame(); sep.setFrameShape(QFrame.HLine); sep.setStyleSheet("color:#333;")
         lay.addWidget(sep)
 
-        # 數值顯示
         grid = QGridLayout()
         grid.setSpacing(4)
         grid.addWidget(QLabel("Include ROI:"), 0, 0)
@@ -488,7 +477,6 @@ class SingleCamAnalysisApp(QMainWindow):
         grid.addWidget(self.lbl_exc_info, 1, 1)
         lay.addLayout(grid)
 
-        # 按鈕
         btn_row = QHBoxLayout()
         self.btn_reset_inc = QPushButton("重置納入")
         self.btn_reset_exc = QPushButton("重置排除")
@@ -498,7 +486,6 @@ class SingleCamAnalysisApp(QMainWindow):
         btn_row.addWidget(self.btn_reset_exc)
         lay.addLayout(btn_row)
 
-        # 隱藏的 SpinBox（供內部計算，不顯示在 UI）
         self.spin_roi_x = QSpinBox(); self.spin_roi_x.setRange(0, 9999); self.spin_roi_x.setVisible(False)
         self.spin_roi_y = QSpinBox(); self.spin_roi_y.setRange(0, 9999); self.spin_roi_y.setVisible(False)
         self.spin_roi_w = QSpinBox(); self.spin_roi_w.setRange(1, 9999); self.spin_roi_w.setValue(9999); self.spin_roi_w.setVisible(False)
@@ -510,6 +497,7 @@ class SingleCamAnalysisApp(QMainWindow):
         grp = self._grp("數值記錄")
         lay = QVBoxLayout(grp)
 
+        # 檔名前綴
         fn_row = QHBoxLayout()
         fn_row.addWidget(QLabel("檔名前綴:"))
         self.edit_filename = QLineEdit("measurement")
@@ -517,11 +505,38 @@ class SingleCamAnalysisApp(QMainWindow):
         fn_row.addWidget(self.edit_filename)
         lay.addLayout(fn_row)
 
+        # ── 截圖選項 ──────────────────────────────────────────
+        shot_row = QHBoxLayout()
+        self.chk_screenshot = QCheckBox("同時儲存截圖")
+        self.chk_screenshot.setChecked(True)
+        self.chk_screenshot.setStyleSheet("color: #80DEEA; font-size: 13px;")
+        shot_row.addWidget(self.chk_screenshot)
+
+        # 截圖間隔
+        shot_row.addWidget(QLabel("每"))
+        self.spin_shot_interval = QSpinBox()
+        self.spin_shot_interval.setRange(1, 9999)
+        self.spin_shot_interval.setValue(1)
+        self.spin_shot_interval.setFixedWidth(60)
+        self.spin_shot_interval.setToolTip("每隔幾筆資料截圖一次（1 = 每筆都截）")
+        shot_row.addWidget(self.spin_shot_interval)
+        shot_row.addWidget(QLabel("筆截一張"))
+        lay.addLayout(shot_row)
+
+        # 截圖資料夾提示
+        self.lbl_shot_dir = QLabel("截圖位置: —")
+        self.lbl_shot_dir.setStyleSheet("color: #546E7A; font-size: 11px;")
+        self.lbl_shot_dir.setWordWrap(True)
+        lay.addWidget(self.lbl_shot_dir)
+
+        sep = QFrame(); sep.setFrameShape(QFrame.HLine); sep.setStyleSheet("color:#333;")
+        lay.addWidget(sep)
+
         self.lbl_record_status = QLabel("● 未記錄")
         self.lbl_record_status.setStyleSheet("color: #777; font-size: 13px;")
         lay.addWidget(self.lbl_record_status)
 
-        self.lbl_record_count = QLabel("已記錄: 0 筆")
+        self.lbl_record_count = QLabel("已記錄: 0 筆  |  截圖: 0 張")
         self.lbl_record_count.setStyleSheet("color: #aaa; font-size: 12px;")
         lay.addWidget(self.lbl_record_count)
 
@@ -546,24 +561,19 @@ class SingleCamAnalysisApp(QMainWindow):
 
     def on_roi_dragged(self, x, y, w, h, mode):
         if mode == "include":
-            self.spin_roi_x.setValue(x)
-            self.spin_roi_y.setValue(y)
-            self.spin_roi_w.setValue(w)
-            self.spin_roi_h.setValue(h)
+            self.spin_roi_x.setValue(x); self.spin_roi_y.setValue(y)
+            self.spin_roi_w.setValue(w); self.spin_roi_h.setValue(h)
             self.roi_applied = True
             self.lbl_inc_info.setText(f"X{x} Y{y}  {w}×{h}")
             if self.stream_thread:
                 self.stream_thread.set_roi(x, y, w, h, True)
         else:
             self.excl_applied = True
-            self.excl_x = x
-            self.excl_y = y
-            self.excl_w = w
-            self.excl_h = h
+            self.excl_x = x; self.excl_y = y
+            self.excl_w = w; self.excl_h = h
             self.lbl_exc_info.setText(f"X{x} Y{y}  {w}×{h}")
             if self.stream_thread:
                 self.stream_thread.set_excl(x, y, w, h, True)
-
         self._update_roi_mode_label()
 
     def reset_roi(self):
@@ -628,6 +638,9 @@ class SingleCamAnalysisApp(QMainWindow):
             self.btn_start.setEnabled(False)
             self.btn_scan.setEnabled(True)
             self.combo_cams.setEnabled(True)
+            self.combo_res.clear()
+            self.combo_res.setEnabled(False)
+            self.btn_apply_res.setEnabled(False)
             self.image_label.setPixmap(QPixmap())
             self.image_label.setText("無影像")
             logging.info("相機已中斷連線")
@@ -645,11 +658,38 @@ class SingleCamAnalysisApp(QMainWindow):
         if not self.cam.isOpened():
             QMessageBox.warning(self, "錯誤", "無法打開相機"); return
 
-        self.cam.set(cv2.CAP_PROP_FRAME_WIDTH,  1920)
-        self.cam.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+        # ── 讀取相機原生解析度（不強制設定） ──
         cw = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
         ch = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self.spin_roi_w.setValue(cw); self.spin_roi_h.setValue(ch)
+
+        # ── 填入常見解析度選單，將原生解析度放在最前面 ──
+        common_res = [
+            (cw, ch),          # 原生（第一項）
+            (3840, 2160), (2560, 1440), (1920, 1080),
+            (1280, 720),  (1024, 768),  (800, 600),
+            (640, 480),   (320, 240),
+        ]
+        # 去重、保留原生
+        seen = set()
+        res_list = []
+        for w_, h_ in common_res:
+            key = (w_, h_)
+            if key not in seen:
+                seen.add(key)
+                res_list.append(key)
+
+        self.combo_res.blockSignals(True)
+        self.combo_res.clear()
+        for w_, h_ in res_list:
+            label = f"{w_} × {h_}"
+            if w_ == cw and h_ == ch:
+                label += "  ★ 原生"
+            self.combo_res.addItem(label, (w_, h_))
+        self.combo_res.setCurrentIndex(0)
+        self.combo_res.blockSignals(False)
+        self.combo_res.setEnabled(True)
+        self.btn_apply_res.setEnabled(True)
 
         exp_val = self.cam.get(cv2.CAP_PROP_EXPOSURE)
         if exp_val and -15 <= exp_val <= 0:
@@ -665,7 +705,7 @@ class SingleCamAnalysisApp(QMainWindow):
         self.btn_scan.setEnabled(False)
         self.combo_cams.setEnabled(False)
         self.btn_open.setText("中斷連線")
-        logging.info(f"相機打開成功，解析度: {cw}x{ch}")
+        logging.info(f"相機打開成功，原生解析度: {cw}x{ch}")
 
     def toggle_stream(self):
         if not self.is_streaming:
@@ -694,8 +734,43 @@ class SingleCamAnalysisApp(QMainWindow):
         if self.combo_cams.count() > 0 and "未找到" not in self.combo_cams.currentText():
             self.combo_cams.setCurrentIndex(0)
             self.open_camera()
-            if self.cam is not None and self.cam.isOpened():
+            # open_camera 成功後才啟動串流，且確認尚未串流中
+            if self.cam is not None and self.cam.isOpened() and not self.is_streaming:
                 self.toggle_stream()
+
+    # ───────────────── 解析度套用 ────────────────────────────────
+
+    def apply_resolution(self):
+        if not self.cam or not self.cam.isOpened():
+            return
+        data = self.combo_res.currentData()
+        if not data:
+            return
+        target_w, target_h = data
+
+        was_streaming = self.is_streaming
+        if was_streaming:
+            self.toggle_stream()   # 先暫停串流
+
+        self.cam.set(cv2.CAP_PROP_FRAME_WIDTH,  target_w)
+        self.cam.set(cv2.CAP_PROP_FRAME_HEIGHT, target_h)
+
+        # 讀回實際生效的解析度
+        actual_w = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.spin_roi_w.setValue(actual_w)
+        self.spin_roi_h.setValue(actual_h)
+        logging.info(f"解析度套用：要求 {target_w}x{target_h}，實際 {actual_w}x{actual_h}")
+
+        # 更新選單第一項（原生）為實際值
+        if actual_w != target_w or actual_h != target_h:
+            QMessageBox.information(
+                self, "解析度提示",
+                f"相機不支援 {target_w}×{target_h}，\n實際設定為 {actual_w}×{actual_h}"
+            )
+
+        if was_streaming:
+            self.toggle_stream()   # 重新啟動串流
 
     # ───────────────── 影像控制 ─────────────────────────────────
 
@@ -726,24 +801,35 @@ class SingleCamAnalysisApp(QMainWindow):
 
     def _start_recording(self):
         prefix = self.edit_filename.text().strip() or "measurement"
-        # 建立 result 資料夾
         result_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
         os.makedirs(result_dir, exist_ok=True)
 
-        ts  = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = os.path.join(result_dir, f"{prefix}_{ts}.csv")
+        ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
+        basename = f"{prefix}_{ts}"
+        filename = os.path.join(result_dir, f"{basename}.csv")
+
+        # ── 截圖子資料夾（與 CSV 同名） ──────────────────────
+        if self.chk_screenshot.isChecked():
+            self._screenshot_dir = os.path.join(result_dir, basename)
+            os.makedirs(self._screenshot_dir, exist_ok=True)
+            self.lbl_shot_dir.setText(f"截圖位置: result/{basename}/")
+        else:
+            self._screenshot_dir = ""
+            self.lbl_shot_dir.setText("截圖位置: —（已停用）")
 
         try:
             self._csv_file   = open(filename, "w", newline="", encoding="utf-8-sig")
             self._csv_writer = csv.writer(self._csv_file)
-            # 標題列
+            # 標題列（新增 Screenshot 欄）
             self._csv_writer.writerow([
                 "Timestamp", "R_mean", "G_mean", "B_mean",
                 "H_deg", "S_pct", "L_pct", "Intensity",
-                "Exposure", "WB_K", "Resolution"
+                "Exposure", "WB_K", "Resolution", "Screenshot"
             ])
             self._recording    = True
             self._record_count = 0
+            self._shot_count   = 0               # ← 截圖計數
+
             self.btn_record.setText("■ 停止記錄")
             self.btn_record.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;")
             self.lbl_record_status.setText(f"● 記錄中：{os.path.basename(filename)}")
@@ -762,12 +848,31 @@ class SingleCamAnalysisApp(QMainWindow):
         self.btn_record.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;")
         self.lbl_record_status.setText("● 已停止記錄")
         self.lbl_record_status.setStyleSheet("color: #777; font-size: 13px;")
-        logging.info(f"停止記錄，共 {self._record_count} 筆")
+        self.lbl_shot_dir.setText("截圖位置: —")
+        logging.info(f"停止記錄，共 {self._record_count} 筆，截圖 {getattr(self, '_shot_count', 0)} 張")
 
     def _write_record(self, stats: dict):
         if not self._recording or self._csv_writer is None:
             return
+
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+        # ── 截圖 ──────────────────────────────────────────────
+        shot_filename = ""
+        interval = self.spin_shot_interval.value()
+        if (self.chk_screenshot.isChecked()
+                and self._screenshot_dir
+                and self._latest_frame is not None
+                and (self._record_count % interval == 0)):          # ← 依間隔截圖
+            shot_name = f"frame_{self._record_count:06d}_{ts.replace(':', '-').replace(' ', '_')}.png"
+            shot_path = os.path.join(self._screenshot_dir, shot_name)
+            try:
+                cv2.imwrite(shot_path, self._latest_frame)
+                shot_filename = shot_name
+                self._shot_count += 1
+            except Exception as e:
+                logging.warning(f"截圖失敗: {e}")
+
         self._csv_writer.writerow([
             ts,
             f"{stats['R']:.3f}", f"{stats['G']:.3f}", f"{stats['B']:.3f}",
@@ -775,14 +880,20 @@ class SingleCamAnalysisApp(QMainWindow):
             f"{stats['Intensity']:.3f}",
             f"{stats['Exposure']:.1f}" if stats['Exposure'] else "",
             f"{stats['WB']:.0f}"       if stats['WB'] else "",
-            stats["Resolution"]
+            stats["Resolution"],
+            shot_filename              # ← 截圖檔名（無截圖時為空字串）
         ])
         self._record_count += 1
-        self.lbl_record_count.setText(f"已記錄: {self._record_count} 筆")
+        self.lbl_record_count.setText(
+            f"已記錄: {self._record_count} 筆  |  截圖: {getattr(self, '_shot_count', 0)} 張"
+        )
 
     # ───────────────── UI 更新 ───────────────────────────────────
 
     def update_ui(self, bgr_img: np.ndarray, stats: dict):
+        # 保存最新幀（截圖用，BGR 原始尺寸）
+        self._latest_frame = bgr_img.copy()
+
         self.lbl_r.setText(f"R 平均: {stats['R']:.1f}")
         self.lbl_g.setText(f"G 平均: {stats['G']:.1f}")
         self.lbl_b.setText(f"B 平均: {stats['B']:.1f}")
@@ -803,10 +914,8 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_fps.setText(f"FPS: {fps:.1f}")
         self._last_frame_time = curr_time
 
-        # 寫入 CSV
         self._write_record(stats)
 
-        # 顯示影像（排除框在 paintEvent 疊上去）
         h, w, ch = bgr_img.shape
         rgb_img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
         qimg = QImage(rgb_img.data, w, h, ch * w, QImage.Format_RGB888).copy()
