@@ -46,6 +46,15 @@ class CameraThread(QThread):
         self.excl_w = 0; self.excl_h = 0
         self.apply_excl_flag = False
 
+        # 輸出縮放尺寸（None = 不縮放，保持原生）
+        self.output_w = None
+        self.output_h = None
+
+    def set_output_size(self, w, h):
+        """設定輸出縮放尺寸。w/h 為 None 表示不縮放。"""
+        self.output_w = w
+        self.output_h = h
+
     def set_roi(self, x, y, w, h, apply_flag):
         self.roi_x = x; self.roi_y = y
         self.roi_w = w; self.roi_h = h
@@ -124,6 +133,13 @@ class CameraThread(QThread):
             exp_val = self.cam.get(cv2.CAP_PROP_EXPOSURE)
             wb_val  = self.cam.get(cv2.CAP_PROP_WB_TEMPERATURE)
 
+            # ── 等比例縮放輸出（統計已算完，縮放只影響顯示與截圖） ──
+            out_frame = proc_bgr
+            if self.output_w and self.output_h:
+                out_frame = cv2.resize(proc_bgr, (self.output_w, self.output_h),
+                                       interpolation=cv2.INTER_AREA)
+                h_disp, w_disp = self.output_h, self.output_w
+
             stats = {
                 "R": r_mean, "G": g_mean, "B": b_mean,
                 "H": h_mean, "S": s_mean, "L": l_mean,
@@ -133,7 +149,7 @@ class CameraThread(QThread):
                 "Resolution": f"{w_disp} x {h_disp}"
             }
 
-            self.frame_ready.emit(proc_bgr, stats)
+            self.frame_ready.emit(out_frame, stats)
 
             elapsed = time.time() - t0
             time.sleep(max(1.0 / max(1, self.target_fps) - elapsed, 0.001))
@@ -284,6 +300,12 @@ class SingleCamAnalysisApp(QMainWindow):
         self.excl_applied  = False
         self.excl_x = 0; self.excl_y = 0
         self.excl_w = 0; self.excl_h = 0
+
+        # 輸出縮放（None = 原生不縮放）
+        self._output_w  = None
+        self._output_h  = None
+        self._native_w  = 0
+        self._native_h  = 0
 
         # 記錄狀態
         self._recording      = False
@@ -641,6 +663,10 @@ class SingleCamAnalysisApp(QMainWindow):
             self.combo_res.clear()
             self.combo_res.setEnabled(False)
             self.btn_apply_res.setEnabled(False)
+            self._output_w = None
+            self._output_h = None
+            self._native_w = 0
+            self._native_h = 0
             self.image_label.setPixmap(QPixmap())
             self.image_label.setText("無影像")
             logging.info("相機已中斷連線")
@@ -661,31 +687,26 @@ class SingleCamAnalysisApp(QMainWindow):
         # ── 讀取相機原生解析度（不強制設定） ──
         cw = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
         ch = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self._native_w = cw   # 記住原生，供縮放計算用
+        self._native_h = ch
         self.spin_roi_w.setValue(cw); self.spin_roi_h.setValue(ch)
 
-        # ── 填入常見解析度選單，將原生解析度放在最前面 ──
-        common_res = [
-            (cw, ch),          # 原生（第一項）
-            (3840, 2160), (2560, 1440), (1920, 1080),
-            (1280, 720),  (1024, 768),  (800, 600),
-            (640, 480),   (320, 240),
-        ]
-        # 去重、保留原生
-        seen = set()
-        res_list = []
-        for w_, h_ in common_res:
-            key = (w_, h_)
-            if key not in seen:
-                seen.add(key)
-                res_list.append(key)
-
+        # ── 從原生解析度等比例縮放產生選單 ──
+        # 縮放分母：1(原生), 2, 3, 4, 6, 8 ...，只要縮放後寬 >= 160
         self.combo_res.blockSignals(True)
         self.combo_res.clear()
-        for w_, h_ in res_list:
-            label = f"{w_} × {h_}"
-            if w_ == cw and h_ == ch:
+        divisors = [1, 2, 3, 4, 6, 8, 12, 16]
+        for d in divisors:
+            sw = cw // d
+            sh = ch // d
+            if sw < 160 or sh < 120:
+                break
+            label = f"{sw} × {sh}"
+            if d == 1:
                 label += "  ★ 原生"
-            self.combo_res.addItem(label, (w_, h_))
+            else:
+                label += f"  (1/{d})"
+            self.combo_res.addItem(label, (sw, sh))
         self.combo_res.setCurrentIndex(0)
         self.combo_res.blockSignals(False)
         self.combo_res.setEnabled(True)
@@ -718,6 +739,10 @@ class SingleCamAnalysisApp(QMainWindow):
                 self.stream_thread.set_excl(
                     self.excl_x, self.excl_y, self.excl_w, self.excl_h, True)
             self.stream_thread.set_fps(self.spin_fps.value())
+            # 傳入輸出縮放尺寸
+            out_w = getattr(self, '_output_w', None)
+            out_h = getattr(self, '_output_h', None)
+            self.stream_thread.set_output_size(out_w, out_h)
             self.stream_thread.frame_ready.connect(self.update_ui)
             self.stream_thread.start()
             self.btn_start.setText("停止讀取")
@@ -747,30 +772,27 @@ class SingleCamAnalysisApp(QMainWindow):
         if not data:
             return
         target_w, target_h = data
+        native_w = getattr(self, '_native_w', target_w)
+        native_h = getattr(self, '_native_h', target_h)
 
         was_streaming = self.is_streaming
         if was_streaming:
-            self.toggle_stream()   # 先暫停串流
+            self.toggle_stream()
 
-        self.cam.set(cv2.CAP_PROP_FRAME_WIDTH,  target_w)
-        self.cam.set(cv2.CAP_PROP_FRAME_HEIGHT, target_h)
+        # 通知 thread 要縮放到的尺寸（None = 不縮放，用原生）
+        if target_w == native_w and target_h == native_h:
+            self._output_w = None
+            self._output_h = None
+        else:
+            self._output_w = target_w
+            self._output_h = target_h
 
-        # 讀回實際生效的解析度
-        actual_w = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
-        actual_h = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.spin_roi_w.setValue(actual_w)
-        self.spin_roi_h.setValue(actual_h)
-        logging.info(f"解析度套用：要求 {target_w}x{target_h}，實際 {actual_w}x{actual_h}")
-
-        # 更新選單第一項（原生）為實際值
-        if actual_w != target_w or actual_h != target_h:
-            QMessageBox.information(
-                self, "解析度提示",
-                f"相機不支援 {target_w}×{target_h}，\n實際設定為 {actual_w}×{actual_h}"
-            )
+        self.spin_roi_w.setValue(target_w)
+        self.spin_roi_h.setValue(target_h)
+        logging.info(f"輸出解析度設定為 {target_w}×{target_h}（原生 {native_w}×{native_h}）")
 
         if was_streaming:
-            self.toggle_stream()   # 重新啟動串流
+            self.toggle_stream()
 
     # ───────────────── 影像控制 ─────────────────────────────────
 
