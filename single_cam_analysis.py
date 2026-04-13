@@ -312,8 +312,21 @@ class SingleCamAnalysisApp(QMainWindow):
         self._csv_file       = None
         self._csv_writer     = None
         self._record_count   = 0
-        self._screenshot_dir = ""          # ← 截圖子資料夾路徑
-        self._latest_frame   = None        # ← 保存最新一幀（供截圖用）
+        self._screenshot_dir = ""
+        self._latest_frame   = None
+
+        # CLI 監控（與 PyQt UI 並行輸出到終端機）
+        try:
+            from cli_monitor import CLIMonitor
+            import argparse
+            # 讀取命令列參數（-v / --verbose）
+            _p = argparse.ArgumentParser(add_help=False)
+            _p.add_argument("--verbose", "-v", action="store_true")
+            _p.add_argument("--change-only", action="store_true")
+            _args, _ = _p.parse_known_args()
+            self._cli = CLIMonitor(verbose=_args.verbose, change_only=_args.change_only)
+        except ImportError:
+            self._cli = None
 
         self._setup_ui()
 
@@ -405,16 +418,25 @@ class SingleCamAnalysisApp(QMainWindow):
         grp = self._grp("即時影像統計資料")
         lay = QGridLayout(grp)
 
+        # ── 主色塊顯示（Row 0，橫跨兩欄） ──
+        self.lbl_main = QLabel("顏色: --")
+        self.lbl_main.setAlignment(Qt.AlignCenter)
+        self.lbl_main.setStyleSheet(
+            "font-size: 17px; font-weight: bold; padding: 8px; border: 1px solid #444;"
+        )
+        self.lbl_main.setMinimumHeight(48)
+        lay.addWidget(self.lbl_main, 0, 0, 1, 2)
+
         def lbl(t): return QLabel(t)
 
-        self.lbl_r = lbl("R 平均: --"); self.lbl_h = lbl("色調 (H): --°")
-        self.lbl_g = lbl("G 平均: --"); self.lbl_s = lbl("飽和度 (S): --%")
-        self.lbl_b = lbl("B 平均: --"); self.lbl_l = lbl("亮度 (L): --%")
-        self.lbl_intensity = lbl("平均光強: --")
+        self.lbl_r = lbl("R: --"); self.lbl_h = lbl("H: --°")
+        self.lbl_g = lbl("G: --"); self.lbl_s = lbl("S: --%")
+        self.lbl_b = lbl("B: --"); self.lbl_l = lbl("亮度: --")
+        self.lbl_intensity = lbl("光強: --")
         self.lbl_intensity.setStyleSheet("color: #FFD700; font-weight: bold;")
-        self.lbl_exposure = lbl("曝光值: --")
-        self.lbl_wb  = lbl("白平衡(K): --")
-        self.lbl_res = lbl("當前解析度: --")
+        self.lbl_exposure = lbl("曝光: --")
+        self.lbl_wb  = lbl("WB: --")
+        self.lbl_res = lbl("解析度: --")
         self.lbl_fps = lbl("FPS: --")
         self.lbl_cpu = lbl("CPU: --%")
         self.lbl_ram = lbl("RAM: --%")
@@ -422,9 +444,9 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_roi_mode.setStyleSheet("color: #90CAF9;")
 
         widgets = [
-            self.lbl_r, self.lbl_h,
-            self.lbl_g, self.lbl_s,
-            self.lbl_b, self.lbl_l,
+            self.lbl_r,        self.lbl_h,
+            self.lbl_g,        self.lbl_s,
+            self.lbl_b,        self.lbl_l,
             self.lbl_intensity, None,
             self.lbl_exposure,  self.lbl_wb,
             self.lbl_res,       None,
@@ -432,7 +454,7 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_fps,       None,
             self.lbl_cpu,       self.lbl_ram,
         ]
-        row = 0
+        row = 1   # 從 1 開始，Row 0 已被 lbl_main 佔用
         for i in range(0, len(widgets), 2):
             left_w  = widgets[i]
             right_w = widgets[i+1] if i+1 < len(widgets) else None
@@ -823,54 +845,116 @@ class SingleCamAnalysisApp(QMainWindow):
 
     def _start_recording(self):
         prefix = self.edit_filename.text().strip() or "measurement"
-        result_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
-        os.makedirs(result_dir, exist_ok=True)
-
+        result_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
+        
         ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
         basename = f"{prefix}_{ts}"
-        filename = os.path.join(result_dir, f"{basename}.csv")
+        
+        # ── 建立此次記錄的專屬資料夾 (Session Folder) ──
+        self._session_dir = os.path.join(result_root, basename)
+        os.makedirs(self._session_dir, exist_ok=True)
+        
+        # CSV 與 TXT 的完整路徑
+        csv_filename = os.path.join(self._session_dir, f"{basename}.csv")
+        self._summary_path = os.path.join(self._session_dir, f"{basename}_summary.txt")
 
-        # ── 截圖子資料夾（與 CSV 同名） ──────────────────────
+        # ── 截圖設定 ──────────────────────
         if self.chk_screenshot.isChecked():
-            self._screenshot_dir = os.path.join(result_dir, basename)
-            os.makedirs(self._screenshot_dir, exist_ok=True)
-            self.lbl_shot_dir.setText(f"截圖位置: result/{basename}/")
+            self._screenshot_dir = self._session_dir
+            # UI 提示：顯示相對於 result 的路徑
+            self.lbl_shot_dir.setText(f"儲存位置: result/{basename}/")
         else:
             self._screenshot_dir = ""
-            self.lbl_shot_dir.setText("截圖位置: —（已停用）")
+            self.lbl_shot_dir.setText(f"儲存位置: result/{basename}/ (僅數據)")
 
         try:
-            self._csv_file   = open(filename, "w", newline="", encoding="utf-8-sig")
+            self._csv_file   = open(csv_filename, "w", newline="", encoding="utf-8-sig")
             self._csv_writer = csv.writer(self._csv_file)
-            # 標題列（新增 Screenshot 欄）
+            # 標題列
             self._csv_writer.writerow([
                 "Timestamp", "R_mean", "G_mean", "B_mean",
                 "H_deg", "S_pct", "L_pct", "Intensity",
                 "Exposure", "WB_K", "Resolution", "Screenshot"
             ])
+            
             self._recording    = True
             self._record_count = 0
-            self._shot_count   = 0               # ← 截圖計數
+            self._shot_count   = 0
+            self._start_time   = datetime.now()
+
+            # 初始化統計累加值
+            self._sums = {
+                "R": 0.0, "G": 0.0, "B": 0.0,
+                "H": 0.0, "S": 0.0, "L": 0.0,
+                "Intensity": 0.0,
+                "Exposure": 0.0,
+                "WB": 0.0
+            }
+            # 有些數值可能是 None 或 0，記錄有效次數
+            self._valid_counts = {k: 0 for k in self._sums.keys()}
 
             self.btn_record.setText("■ 停止記錄")
             self.btn_record.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;")
-            self.lbl_record_status.setText(f"● 記錄中：{os.path.basename(filename)}")
+            self.lbl_record_status.setText(f"● 記錄中：{basename}")
             self.lbl_record_status.setStyleSheet("color: #EF5350; font-size: 12px;")
-            logging.info(f"開始記錄到 {filename}")
+            logging.info(f"開始記錄到 {csv_filename}")
         except Exception as e:
             QMessageBox.warning(self, "記錄失敗", str(e))
 
     def _stop_recording(self):
+        if not self._recording:
+            return
+
         self._recording = False
+        end_time = datetime.now()
+        duration = (end_time - self._start_time).total_seconds()
+
+        # ── 計算平均值並寫入 TXT ──
+        try:
+            with open(self._summary_path, "w", encoding="utf-8") as f:
+                f.write("==================================================\n")
+                f.write("  Analysis Session Summary - 分析數據摘要\n")
+                f.write("==================================================\n")
+                f.write(f"Start Time:  {self._start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"End Time:    {end_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Duration:    {duration:.1f} seconds\n")
+                f.write(f"Total Records: {self._record_count} lines\n")
+                f.write("--------------------------------------------------\n")
+                f.write("  Average Values (從開始到結束之平均值):\n")
+                f.write("--------------------------------------------------\n")
+                
+                for k in ["Intensity", "L", "R", "G", "B", "H", "S", "Exposure", "WB"]:
+                    count = self._valid_counts.get(k, 0)
+                    if count > 0:
+                        avg = self._sums[k] / count
+                        unit = ""
+                        if k == "L" or k == "S": unit = "%"
+                        elif k == "H":           unit = "°"
+                        elif k == "WB":          unit = "K"
+                        
+                        label = k
+                        if k == "Intensity": label = "Intensity (光強)"
+                        elif k == "L":       label = "Luminance (亮度)"
+                        
+                        f.write(f"{label:<18}: {avg:>10.3f} {unit}\n")
+                    else:
+                        f.write(f"{k:<18}: {'N/A':>10}\n")
+                
+                f.write("==================================================\n")
+            logging.info(f"摘要已儲存至 {self._summary_path}")
+        except Exception as e:
+            logging.error(f"寫入摘要 TXT 失敗: {e}")
+
         if self._csv_file:
             self._csv_file.close()
             self._csv_file   = None
             self._csv_writer = None
+
         self.btn_record.setText("▶ 開始記錄")
         self.btn_record.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;")
         self.lbl_record_status.setText("● 已停止記錄")
         self.lbl_record_status.setStyleSheet("color: #777; font-size: 13px;")
-        self.lbl_shot_dir.setText("截圖位置: —")
+        self.lbl_shot_dir.setText("儲存位置: —")
         logging.info(f"停止記錄，共 {self._record_count} 筆，截圖 {getattr(self, '_shot_count', 0)} 張")
 
     def _write_record(self, stats: dict):
@@ -879,13 +963,23 @@ class SingleCamAnalysisApp(QMainWindow):
 
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
+        # ── 累加數值用於平均計算 ──
+        for k in self._sums.keys():
+            val = stats.get(k)
+            if val is not None:
+                try:
+                    self._sums[k] += float(val)
+                    self._valid_counts[k] += 1
+                except (ValueError, TypeError):
+                    pass
+
         # ── 截圖 ──────────────────────────────────────────────
         shot_filename = ""
         interval = self.spin_shot_interval.value()
         if (self.chk_screenshot.isChecked()
                 and self._screenshot_dir
                 and self._latest_frame is not None
-                and (self._record_count % interval == 0)):          # ← 依間隔截圖
+                and (self._record_count % interval == 0)):
             shot_name = f"frame_{self._record_count:06d}_{ts.replace(':', '-').replace(' ', '_')}.png"
             shot_path = os.path.join(self._screenshot_dir, shot_name)
             try:
@@ -903,12 +997,49 @@ class SingleCamAnalysisApp(QMainWindow):
             f"{stats['Exposure']:.1f}" if stats['Exposure'] else "",
             f"{stats['WB']:.0f}"       if stats['WB'] else "",
             stats["Resolution"],
-            shot_filename              # ← 截圖檔名（無截圖時為空字串）
+            shot_filename
         ])
         self._record_count += 1
         self.lbl_record_count.setText(
             f"已記錄: {self._record_count} 筆  |  截圖: {getattr(self, '_shot_count', 0)} 張"
         )
+
+    # ───────────────── 顏色語意分析 ─────────────────────────────
+
+    def analyze_color(self, stats: dict) -> tuple[str, str]:
+        r, g, b = stats['R'], stats['G'], stats['B']
+        h, s, l = stats['H'], stats['S'], stats['L']
+
+        hex_color = "#{:02X}{:02X}{:02X}".format(int(r), int(g), int(b))
+
+        # 色調名稱
+        if   h < 30 or h >= 330: hue_name = "紅"
+        elif h < 90:              hue_name = "黃"
+        elif h < 150:             hue_name = "綠"
+        elif h < 210:             hue_name = "青"
+        elif h < 270:             hue_name = "藍"
+        else:                     hue_name = "紫"
+
+        # 飽和度描述
+        if   s < 8:  sat_desc = "無彩"
+        elif s < 25: sat_desc = "低飽和"
+        elif s < 50: sat_desc = "柔和"
+        else:        sat_desc = "鮮豔"
+
+        # 亮度描述
+        if   l < 20: light_desc = "極暗"
+        elif l < 40: light_desc = "偏暗"
+        elif l < 65: light_desc = "中等"
+        elif l < 80: light_desc = "偏亮"
+        else:        light_desc = "極亮"
+
+        # 無彩色時不顯示色調
+        desc = f"{hue_name} / {sat_desc} / {light_desc}" if s >= 8 else f"{sat_desc} / {light_desc}"
+        return hex_color, desc
+
+    def make_bar(self, value: float, max_val: float = 100, width: int = 10) -> str:
+        filled = max(0, min(width, int(value / max_val * width)))
+        return "▓" * filled + "░" * (width - filled)
 
     # ───────────────── UI 更新 ───────────────────────────────────
 
@@ -916,19 +1047,55 @@ class SingleCamAnalysisApp(QMainWindow):
         # 保存最新幀（截圖用，BGR 原始尺寸）
         self._latest_frame = bgr_img.copy()
 
-        self.lbl_r.setText(f"R 平均: {stats['R']:.1f}")
-        self.lbl_g.setText(f"G 平均: {stats['G']:.1f}")
-        self.lbl_b.setText(f"B 平均: {stats['B']:.1f}")
-        self.lbl_h.setText(f"色調 (H): {stats['H']:.1f}°")
-        self.lbl_s.setText(f"飽和度 (S): {stats['S']:.1f}%")
-        self.lbl_l.setText(f"亮度 (L): {stats['L']:.1f}%")
-        self.lbl_intensity.setText(f"平均光強: {stats['Intensity']:.2f}")
+        # ── 主色塊 ──────────────────────────────────────────────
+        hex_color, color_desc = self.analyze_color(stats)
+        text_color = "#000000" if stats['L'] > 55 else "#FFFFFF"
+        self.lbl_main.setText(f"{hex_color}   {color_desc}")
+        self.lbl_main.setStyleSheet(f"""
+            font-size: 17px; font-weight: bold; padding: 8px;
+            border: 1px solid #444;
+            background-color: {hex_color};
+            color: {text_color};
+        """)
 
+        # ── RGB / HSL 數值 ───────────────────────────────────────
+        self.lbl_r.setText(f"R: {int(stats['R'])}")
+        self.lbl_g.setText(f"G: {int(stats['G'])}")
+        self.lbl_b.setText(f"B: {int(stats['B'])}")
+        self.lbl_h.setText(f"H: {stats['H']:.0f}°")
+        self.lbl_s.setText(f"S: {stats['S']:.1f}%")
+
+        # ── 亮度條 ───────────────────────────────────────────────
+        bar = self.make_bar(stats['L'])
+        self.lbl_l.setText(f"亮度: {bar} {stats['L']:.1f}%")
+
+        # ── 光強 ─────────────────────────────────────────────────
+        self.lbl_intensity.setText(f"光強: {stats['Intensity']:.1f}")
+
+        # ── 曝光語意 ─────────────────────────────────────────────
         exp = stats['Exposure']
-        self.lbl_exposure.setText(f"曝光值: {exp:.1f}" if exp else "曝光值: --")
+        if exp:
+            if exp <= -12:  exp_desc = "過暗 ⚠"
+            elif exp <= -8: exp_desc = "偏暗"
+            elif exp >= -1: exp_desc = "過亮 ⚠"
+            else:           exp_desc = "正常 ✓"
+            self.lbl_exposure.setText(f"曝光: {exp:.1f}  {exp_desc}")
+        else:
+            self.lbl_exposure.setText("曝光: --")
+
+        # ── 白平衡語意 ───────────────────────────────────────────
         wb = stats['WB']
-        self.lbl_wb.setText(f"白平衡(K): {wb:.0f}" if wb else "白平衡(K): --")
-        self.lbl_res.setText(f"當前解析度: {stats['Resolution']}")
+        if wb:
+            if   wb < 3200: wb_desc = "極冷"
+            elif wb < 4500: wb_desc = "暖"
+            elif wb < 5500: wb_desc = "中性"
+            elif wb < 7000: wb_desc = "偏冷"
+            else:           wb_desc = "冷"
+            self.lbl_wb.setText(f"WB: {wb:.0f}K  {wb_desc}")
+        else:
+            self.lbl_wb.setText("WB: --")
+
+        self.lbl_res.setText(f"解析度: {stats['Resolution']}")
 
         curr_time = time.time()
         if self._last_frame_time > 0:
@@ -937,6 +1104,10 @@ class SingleCamAnalysisApp(QMainWindow):
         self._last_frame_time = curr_time
 
         self._write_record(stats)
+
+        # CLI 監控輸出
+        if self._cli is not None:
+            self._cli.push(stats)
 
         h, w, ch = bgr_img.shape
         rgb_img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
@@ -961,6 +1132,8 @@ class SingleCamAnalysisApp(QMainWindow):
             self.stream_thread.stop()
         if self.cam:
             self.cam.release()
+        if self._cli is not None:
+            self._cli.print_summary()
         event.accept()
 
 
