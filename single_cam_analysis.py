@@ -181,6 +181,7 @@ class ROIDrawLabel(QLabel):
         self.pixmap_offset = QPoint(0, 0)
         self.active_include_rect = None
         self.active_exclude_rect = None
+        self.orig_exclude_rect = None
         self.setMouseTracking(True)
 
     def set_mode(self, mode: str):
@@ -199,6 +200,17 @@ class ROIDrawLabel(QLabel):
         x_off = (self.width()  - self.pixmap_size.width())  // 2
         y_off = (self.height() - self.pixmap_size.height()) // 2
         self.pixmap_offset = QPoint(max(0, x_off), max(0, y_off))
+
+        if getattr(self, 'orig_exclude_rect', None) is not None:
+            ox, oy, ow, oh = self.orig_exclude_rect
+            if self.image_width > 0 and self.image_height > 0:
+                sx = self.pixmap_size.width() / self.image_width
+                sy = self.pixmap_size.height() / self.image_height
+                self.active_exclude_rect = QRect(
+                    self.pixmap_offset.x() + int(ox * sx),
+                    self.pixmap_offset.y() + int(oy * sy),
+                    int(ow * sx), int(oh * sy)
+                )
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -252,6 +264,7 @@ class ROIDrawLabel(QLabel):
             self.active_include_rect = label_rect
         else:
             self.active_exclude_rect = label_rect
+            self.orig_exclude_rect = (orig_x, orig_y, orig_w, orig_h)
 
         self.roi_selected.emit(orig_x, orig_y, orig_w, orig_h, self.mode)
 
@@ -261,6 +274,12 @@ class ROIDrawLabel(QLabel):
 
     def clear_exclude_rect(self):
         self.active_exclude_rect = None
+        self.orig_exclude_rect = None
+        self.update()
+
+    def set_exclude_rect_orig(self, x, y, w, h):
+        self.orig_exclude_rect = (x, y, w, h)
+        self._update_geometry()
         self.update()
 
     def paintEvent(self, event):
@@ -676,10 +695,11 @@ class SingleCamAnalysisApp(QMainWindow):
 
         self.lbl_main = QLabel("顏色: --")
         self.lbl_main.setAlignment(Qt.AlignCenter)
+        self.lbl_main.setWordWrap(True)
+        self.lbl_main.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.lbl_main.setStyleSheet(
-            "font-size: 14px; font-weight: bold; padding: 6px; border: 1px solid #444;"
+            "font-size: 13px; font-weight: bold; padding: 2px; border: 1px solid #444; border-radius: 4px;"
         )
-        self.lbl_main.setMinimumHeight(48)
         lay.addWidget(self.lbl_main, 0, 0, 1, 2)
 
         def lbl(t): return QLabel(t)
@@ -1355,10 +1375,11 @@ class SingleCamAnalysisApp(QMainWindow):
         text_color = "#000000" if stats['L'] > 55 else "#FFFFFF"
         self.lbl_main.setText(f"{hex_color}   {desc_zh}")
         self.lbl_main.setStyleSheet(f"""
-            font-size: 14px; font-weight: bold; padding: 6px;
+            font-size: 13px; font-weight: bold; padding: 2px;
             border: 1px solid #444;
             background-color: {hex_color};
             color: {text_color};
+            border-radius: 4px;
         """)
 
         self.lbl_r.setText(f"R: {int(stats['R'])}")
@@ -1494,6 +1515,7 @@ class SingleCamAnalysisApp(QMainWindow):
                 self.excl_applied = re.get("applied", False)
                 if self.excl_applied:
                     self.lbl_exc_info.setText(f"X{self.excl_x} Y{self.excl_y}  {self.excl_w}×{self.excl_h}")
+                    self.image_label.set_exclude_rect_orig(self.excl_x, self.excl_y, self.excl_w, self.excl_h)
 
             self._update_roi_mode_label()
             logging.info("已載入設定檔 default.json")
