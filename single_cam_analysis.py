@@ -37,6 +37,11 @@ import matplotlib
 matplotlib.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'SimHei', 'Arial']
 matplotlib.rcParams['axes.unicode_minus'] = False
 
+try:
+    import scipy
+    _HAS_SCIPY = True
+except ImportError:
+    _HAS_SCIPY = False
 
 # ─────────────────────  CameraThread  ──────────────────────────
 
@@ -695,161 +700,212 @@ class NTUCurvePage(QWidget):
     # ── 外部呼叫：主程式每幀推送 ────────────────────────────────
 
     def update_measurement(self, ntu: Optional[int], stats: dict):
-        """
-        主程式在 update_ui() 中呼叫：
-            self.ntu_curve_page.update_measurement(ntu_val, stats)
-        ntu=None 表示未啟用比對
-        """
+        """主程式呼叫：ntu=None 表示未選定，仍能用插值顯示落點"""
         self._current_ntu   = ntu
         self._current_stats = stats
-        self._redraw_chart()
+        self._update_dot()
         self._update_cards()
 
-    # ── 重繪圖表 ─────────────────────────────────────────────────
+    def push_stats(self, stats: dict):
+        """相容別名：不需指定 NTU 也能更新落點"""
+        self.update_measurement(self._current_ntu, stats)
+
+    # ── 建立靜態圖（切換指標/容差時呼叫）────────────────────────
 
     def _redraw_chart(self):
-        m     = self._current_metric
-        tol   = self._tol_pct
-        db    = NTUstandard.STANDARD_DB
-        ntu_x = self.NTU_VALS
-
+        m        = self._current_metric
+        tol      = self._tol_pct
+        db       = NTUstandard.STANDARD_DB
+        ntu_x    = self.NTU_VALS
         std_vals = [db[n][m] for n in ntu_x]
         upper    = [v * (1 + tol / 100) for v in std_vals]
         lower    = [v * (1 - tol / 100) for v in std_vals]
         color    = self.METRIC_COLORS[m]
 
+        # 插值平滑
+        x_fine = np.linspace(ntu_x[0], ntu_x[-1], 400)
+        if _HAS_SCIPY:
+            from scipy.interpolate import CubicSpline
+            cs     = CubicSpline(ntu_x, std_vals)
+            y_fine = cs(x_fine)
+            y_up   = CubicSpline(ntu_x, upper)(x_fine)
+            y_lo   = CubicSpline(ntu_x, lower)(x_fine)
+        else:
+            y_fine = np.interp(x_fine, ntu_x, std_vals)
+            y_up   = np.interp(x_fine, ntu_x, upper)
+            y_lo   = np.interp(x_fine, ntu_x, lower)
+
+        self._x_fine  = x_fine
+        self._y_fine  = y_fine
+        self._ntu_arr = np.array(ntu_x, dtype=float)
+
         self.figure.clear()
         ax = self.figure.add_subplot(111)
+        self.ax = ax
         ax.set_facecolor("#1A1A1A")
         ax.tick_params(colors="#666", labelsize=9)
         for sp in ax.spines.values():
             sp.set_edgecolor("#2E2E2E")
         ax.set_xlabel("NTU", color="#666", fontsize=9)
         ax.set_ylabel(m, color="#666", fontsize=9)
+        ax.set_title(f"{m}  vs  NTU 標準曲線", color="#CCC", fontsize=11, pad=8)
         ax.grid(axis="y", color="#252525", linewidth=0.6, linestyle="--")
         ax.grid(axis="x", color="#252525", linewidth=0.4, linestyle="--")
 
-        # 容差帶（填色）
-        ax.fill_between(ntu_x, lower, upper,
-                        color=color, alpha=0.12, linewidth=0)
-        ax.plot(ntu_x, upper, color=color, alpha=0.35,
-                linewidth=1, linestyle="--")
-        ax.plot(ntu_x, lower, color=color, alpha=0.35,
-                linewidth=1, linestyle="--")
+        # 容差帶
+        ax.fill_between(x_fine, y_lo, y_up, color=color, alpha=0.13, linewidth=0)
+        ax.plot(x_fine, y_up, color=color, alpha=0.35, linewidth=1, linestyle="--")
+        ax.plot(x_fine, y_lo, color=color, alpha=0.35, linewidth=1, linestyle="--")
 
-        # 標準曲線
-        ax.plot(ntu_x, std_vals, color=color, linewidth=2.2,
-                marker="o", markersize=5, label=f"{m} 標準曲線")
+        # 標準曲線 + 校準點
+        ax.plot(x_fine, y_fine, color=color, linewidth=2.2, label=f"{m} 標準曲線")
+        ax.scatter(ntu_x, std_vals, color=color, s=55, zorder=5,
+                   edgecolors="white", linewidths=1.0)
+        for nx, ny in zip(ntu_x, std_vals):
+            ax.axvline(nx, color="#333", lw=0.8, ls=":")
+            ax.annotate(f"{int(nx)}", xy=(nx, ny),
+                        xytext=(0, 9), textcoords="offset points",
+                        ha="center", fontsize=8, color="#888")
 
-        # 當前量測落點
-        if self._current_ntu is not None and self._current_stats:
-            stat_key = self.STAT_KEY[m]
-            meas_val = self._current_stats.get(stat_key)
-            if meas_val is not None:
-                std_at_ntu = db[self._current_ntu][m]
-                margin     = std_at_ntu * tol / 100
-                in_range   = (std_at_ntu - margin) <= meas_val <= (std_at_ntu + margin)
-                dot_color  = "#00DC00" if in_range else "#E24B4A"
-                # 橫線提示量測值水平位置
-                ax.axhline(meas_val, color=dot_color, alpha=0.25,
-                           linewidth=1, linestyle=":")
-                ax.scatter([self._current_ntu], [meas_val],
-                           color=dot_color, s=90, zorder=5,
-                           label=f"量測值 {meas_val:.2f}")
-                # 標註數值
-                ax.annotate(
-                    f" {meas_val:.2f}",
-                    xy=(self._current_ntu, meas_val),
-                    color=dot_color, fontsize=9,
-                    va="center"
-                )
+        # 可動落點元素（初始隱藏在畫面外）
+        self._dot, = ax.plot([], [], 'o', color="#FFFFFF", ms=11, zorder=8,
+                              markeredgecolor=color, markeredgewidth=2.5,
+                              label="量測值")
+        self._vline = ax.axvline(x=-9999, color="#FFFFFF", lw=1.0,
+                                  ls="--", alpha=0.4, zorder=7)
+        self._hline = ax.axhline(y=-9999, color="#FFFFFF", lw=1.0,
+                                  ls="--", alpha=0.4, zorder=7)
+        self._ann   = ax.text(-9999, -9999, "", color="#FFF", fontsize=9,
+                               ha="left", va="bottom",
+                               bbox=dict(boxstyle="round,pad=0.3",
+                                         facecolor="#1E1E1E", edgecolor=color,
+                                         alpha=0.88),
+                               zorder=9)
 
-        ax.set_xticks(ntu_x)
-        ax.set_xticklabels([str(n) for n in ntu_x])
+        pad_x   = ntu_x[-1] * 0.08
+        y_range = max(y_up) - min(y_lo)
+        ax.set_xlim(-pad_x, ntu_x[-1] + pad_x)
+        ax.set_ylim(min(y_lo) - y_range * 0.12, max(y_up) + y_range * 0.12)
 
-        legend = ax.legend(
-            loc="upper left",
-            facecolor="#1C1C1C",
-            edgecolor="#3A3A3A",
-            labelcolor="white",
-            fontsize=9,
-            framealpha=0.85
+        ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A",
+                  labelcolor="white", fontsize=9, framealpha=0.85)
+        self.canvas.draw()
+
+        if self._current_stats:
+            self._update_dot()
+
+    # ── 輕量更新落點（每幀呼叫）─────────────────────────────────
+
+    def _update_dot(self):
+        if not self._current_stats or not hasattr(self, '_x_fine'):
+            return
+        m        = self._current_metric
+        stat_key = self.STAT_KEY[m]
+        meas     = self._current_stats.get(stat_key)
+        if meas is None:
+            return
+        meas     = float(meas)
+        tol      = self._tol_pct
+        x_fine   = self._x_fine
+        y_fine   = self._y_fine
+
+        # 插值反推估計 NTU
+        best_idx = int(np.argmin(np.abs(y_fine - meas)))
+        est_ntu  = float(x_fine[best_idx])
+        est_std  = float(y_fine[best_idx])
+
+        if self._current_ntu is not None:
+            ref_std  = float(NTUstandard.STANDARD_DB[self._current_ntu][m])
+            plot_x   = float(self._current_ntu)
+            ntu_lbl  = f"NTU {self._current_ntu}"
+        else:
+            ref_std  = est_std
+            plot_x   = est_ntu
+            ntu_lbl  = f"NTU ≈ {est_ntu:.1f}"
+
+        margin   = abs(ref_std) * tol / 100
+        in_band  = (ref_std - margin) <= meas <= (ref_std + margin)
+        diff_pct = (meas - ref_std) / max(abs(ref_std), 1e-6) * 100
+
+        if abs(diff_pct) < 3:   arrow = "≈ 與標準吻合"
+        elif diff_pct > 0:      arrow = "↑ 偏高"
+        else:                   arrow = "↓ 偏低"
+
+        dot_c   = "#00DC00" if in_band else "#E24B4A"
+        ann_txt = (
+            f"量測值: {meas:.2f}\n"
+            f"{ntu_lbl}\n"
+            f"標準值: {ref_std:.2f}  ({diff_pct:+.1f}%)\n"
+            f"{arrow}"
         )
 
+        self._dot.set_data([plot_x], [meas])
+        self._dot.set_markeredgecolor(dot_c)
+        self._vline.set_xdata([plot_x])
+        self._hline.set_ydata([meas])
+        xlim = self.ax.get_xlim()
+        ylim = self.ax.get_ylim()
+        self._ann.set_position((
+            plot_x + (xlim[1] - xlim[0]) * 0.02,
+            meas   + (ylim[1] - ylim[0]) * 0.03
+        ))
+        self._ann.set_text(ann_txt)
+        self._ann.get_bbox_patch().set_edgecolor(dot_c)
         self.canvas.draw_idle()
+
+        self.lbl_overall.setText(
+            f"{'✅' if in_band else '⚠️'}  {ntu_lbl}  ｜  {meas:.2f}  ｜  {arrow}"
+        )
+        self.lbl_overall.setStyleSheet(
+            f"font-size:14px; font-weight:bold; color:{dot_c};"
+            f" padding:6px; border:1.5px solid {dot_c}; border-radius:6px;"
+        )
 
     # ── 更新 PASS/FAIL 卡片 ──────────────────────────────────────
 
     def _update_cards(self):
-        if self._current_ntu is None or not self._current_stats:
-            for m, widgets in self._result_cards.items():
-                widgets["status"].setText("--")
-                widgets["dev"].setText("")
-                widgets["val"].setText("")
-                widgets["frame"].setStyleSheet(
-                    "QFrame { background:#1C1C1C; border:0.5px solid #333; border-radius:6px; }"
-                )
-            self.lbl_overall.setText("等待比對中…")
-            self.lbl_overall.setStyleSheet(
-                "font-size:15px; font-weight:bold; color:#666;"
-                " padding:6px; border:1px solid #333; border-radius:6px;"
-            )
+        if not self._current_stats or not hasattr(self, '_x_fine'):
             return
 
-        db   = NTUstandard.STANDARD_DB
-        tol  = self._tol_pct
-        ntu  = self._current_ntu
-        all_pass = True
+        db  = NTUstandard.STANDARD_DB
+        tol = self._tol_pct
 
+        # 決定比對用的 NTU：若已選定則用選定值，否則插值找最近校準點
+        if self._current_ntu is not None:
+            ref_ntu = self._current_ntu
+        else:
+            m_key    = self.STAT_KEY[self._current_metric]
+            meas_ref = float(self._current_stats.get(m_key, 0.0))
+            best_idx = int(np.argmin(np.abs(self._y_fine - meas_ref)))
+            est_ntu  = float(self._x_fine[best_idx])
+            ref_ntu  = int(self._ntu_arr[int(np.argmin(np.abs(self._ntu_arr - est_ntu)))])
+
+        all_pass = True
         for m in self.METRICS:
             stat_key = self.STAT_KEY[m]
             meas     = self._current_stats.get(stat_key)
             widgets  = self._result_cards[m]
-            color    = self.METRIC_COLORS[m]
-
             if meas is None:
                 continue
-
-            std_v  = db[ntu][m]
-            margin = std_v * tol / 100
+            std_v  = db[ref_ntu][m]
+            margin = abs(std_v) * tol / 100
             passed = (std_v - margin) <= meas <= (std_v + margin)
             dev    = (meas - std_v) / std_v * 100 if std_v != 0 else 0.0
-            dev_s  = f"{dev:+.1f}%"
-
             if not passed:
                 all_pass = False
-
-            # 卡片邊框顏色
-            border_color = "#00DC00" if passed else "#E24B4A"
+            bc = "#00DC00" if passed else "#E24B4A"
             widgets["frame"].setStyleSheet(
-                f"QFrame {{ background:#1C1C1C; border:1.5px solid {border_color};"
-                f" border-top:3px solid {border_color}; border-radius:6px; }}"
+                f"QFrame {{ background:#1C1C1C; border:1.5px solid {bc};"
+                f" border-top:3px solid {bc}; border-radius:6px; }}"
             )
             widgets["status"].setText("PASS" if passed else "FAIL")
             widgets["status"].setStyleSheet(
-                f"color:{'#00DC00' if passed else '#E24B4A'};"
-                " font-size:14px; font-weight:bold; border:none;"
+                f"color:{bc}; font-size:14px; font-weight:bold; border:none;"
             )
-            widgets["dev"].setText(dev_s)
-            widgets["dev"].setStyleSheet(
-                f"color:{'#00DC00' if passed else '#E24B4A'}; font-size:10px; border:none;"
-            )
+            widgets["dev"].setText(f"{dev:+.1f}%")
+            widgets["dev"].setStyleSheet(f"color:{bc}; font-size:10px; border:none;")
             widgets["val"].setText(f"{meas:.2f} / {std_v:.2f}")
             widgets["val"].setStyleSheet("color:#888; font-size:10px; border:none;")
-
-        # 整體結果
-        if all_pass:
-            self.lbl_overall.setText(f"✅  NTU {ntu}  整體 PASS")
-            self.lbl_overall.setStyleSheet(
-                "font-size:15px; font-weight:bold; color:#00DC00;"
-                " padding:6px; border:1.5px solid #00DC00; border-radius:6px;"
-            )
-        else:
-            self.lbl_overall.setText(f"❌  NTU {ntu}  整體 FAIL")
-            self.lbl_overall.setStyleSheet(
-                "font-size:15px; font-weight:bold; color:#E24B4A;"
-                " padding:6px; border:1.5px solid #E24B4A; border-radius:6px;"
-            )
 
 
 # ─────────────────────  MainApp  ──────────────────────────────
