@@ -295,11 +295,10 @@ class ChartPage(QWidget):
         "S (%)":     {"color": "#378ADD", "ls": ":",  "stat_key": "S"},
         "L (%)":     {"color": "#D85A30", "ls": "-.", "stat_key": "L"},
     }
-    MAX_BUFFER = 600   # 最多保留的幀數
-
+    MAX_BUFFER = 2000  # 增加緩衝區
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._buf_size = 120
+        self._buf_size = 300   # 預設顯示更多點，讓圖表感覺沒那麼快
         self._paused   = False
 
         self._data = {k: collections.deque(maxlen=self.MAX_BUFFER)
@@ -405,11 +404,13 @@ class ChartPage(QWidget):
         for name, cfg in self.SERIES.items():
             line, = ax.plot(
                 dummy, dummy,
-                lw=1.6,
+                lw=1.5,
                 color=cfg["color"],
                 linestyle=cfg["ls"],
+                marker='o',         # 增加點狀標記
+                markersize=4,
                 label=name,
-                alpha=0.9
+                alpha=0.8
             )
             self._lines[name] = line
 
@@ -1367,10 +1368,19 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_fps.setText(f"FPS: {fps:.1f}")
         self._last_frame_time = curr_time
 
-        self._write_record(stats)
-
-        # ── 推送到即時折線圖 ──────────────────────────────────
-        self.chart_page.push_stats(stats)
+        # ── 根據 FPS 控制推送到圖表與記錄的頻率 ────────────────
+        now = time.time()
+        # 判斷是否達到應有的時間間隔 (1/FPS)
+        interval = 1.0 / max(1, self.spin_fps.value())
+        
+        # 使用一個內部變數記錄上次推送到圖表的點
+        if not hasattr(self, "_last_chart_push_time"):
+            self._last_chart_push_time = 0
+            
+        if (now - self._last_chart_push_time) >= (interval * 0.95):
+            self.chart_page.push_stats(stats)
+            self._write_record(stats)
+            self._last_chart_push_time = now
 
         if self._cli is not None:
             self._cli.push(stats)
