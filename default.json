@@ -1,0 +1,22 @@
+{
+    "exposure": -6,
+    "wb": 4600,
+    "fps": 5,
+    "filename_prefix": "measurement",
+    "screenshot_enabled": true,
+    "screenshot_interval": 1,
+    "roi_include": {
+        "x": 0,
+        "y": 0,
+        "w": 640,
+        "h": 480,
+        "applied": false
+    },
+    "roi_exclude": {
+        "x": 203,
+        "y": 129,
+        "w": 242,
+        "h": 248,
+        "applied": true
+    }
+}

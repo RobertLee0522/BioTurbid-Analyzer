@@ -9,6 +9,8 @@ import psutil
 import logging
 from datetime import datetime
 import json
+from typing import Optional
+import NTUstandard
 
 logging.basicConfig(level=logging.DEBUG,
                     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -23,7 +25,8 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QGroupBox, QSpinBox, QMessageBox,
     QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton,
-    QCheckBox, QTabWidget, QSizePolicy
+    QCheckBox, QTabWidget, QSizePolicy, QScrollArea, QTableWidget,
+    QTableWidgetItem, QHeaderView
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint
 from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
@@ -525,6 +528,330 @@ class ChartPage(QWidget):
         self.canvas.draw_idle()
 
 
+# ─────────────────────  NTUCurvePage  ─────────────────────────
+
+class NTUCurvePage(QWidget):
+    """
+    NTU 標準曲線比對頁面
+    - 上半部：7 個指標的標準曲線 + 容差帶，當前量測落點以紅點顯示
+    - 下半部：各指標 PASS/FAIL 卡片
+    呼叫 update_measurement(ntu, stats) 即可即時更新落點與卡片
+    """
+
+    METRICS = ["Intensity", "Luminance", "R", "G", "B", "H", "S"]
+    NTU_VALS = [0, 20, 50, 100, 200]
+
+    # 每個指標對應 stats dict 的 key
+    STAT_KEY = {
+        "Intensity": "Intensity",
+        "Luminance": "L",
+        "R": "R", "G": "G", "B": "B",
+        "H": "H", "S": "S",
+    }
+
+    METRIC_COLORS = {
+        "Intensity": "#EF9F27",
+        "Luminance": "#D85A30",
+        "R":         "#E24B4A",
+        "G":         "#1D9E75",
+        "B":         "#378ADD",
+        "H":         "#A855F7",
+        "S":         "#EC4899",
+    }
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._current_metric = "Intensity"
+        self._current_ntu    = None   # None = 未啟用
+        self._current_stats  = {}
+        self._tol_pct        = 10.0
+        self._setup_ui()
+        self._redraw_chart()
+
+    # ── UI 建立 ─────────────────────────────────────────────────
+
+    def _setup_ui(self):
+        self.setStyleSheet("background-color: #121212; color: #E0E0E0;")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        # ── 工具列：指標切換 + 容差設定 ─────────────────────────
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(6)
+
+        self._metric_btns: Dict[str, QPushButton] = {}
+        for m in self.METRICS:
+            btn = QPushButton(m)
+            btn.setCheckable(True)
+            btn.setChecked(m == self._current_metric)
+            btn.setFixedHeight(30)
+            color = self.METRIC_COLORS[m]
+            btn.setStyleSheet(
+                f"QPushButton {{ background:#1E1E1E; color:#AAA; border:1px solid #444;"
+                f" border-radius:4px; padding:0 10px; font-size:13px; }}"
+                f"QPushButton:checked {{ background:{color}22; color:{color};"
+                f" border:1.5px solid {color}; font-weight:bold; }}"
+                f"QPushButton:hover {{ background:#2A2A2A; }}"
+            )
+            btn.clicked.connect(lambda _, mm=m: self._on_metric_click(mm))
+            top_bar.addWidget(btn)
+            self._metric_btns[m] = btn
+
+        top_bar.addStretch()
+        top_bar.addWidget(QLabel("容差 (%):"))
+        self.spin_tol = QSpinBox()
+        self.spin_tol.setRange(1, 50)
+        self.spin_tol.setValue(10)
+        self.spin_tol.setFixedWidth(70)
+        self.spin_tol.setStyleSheet(
+            "QSpinBox { background:#1E1E1E; color:#E0E0E0; border:1px solid #444; padding:3px; }"
+        )
+        self.spin_tol.valueChanged.connect(self._on_tol_changed)
+        top_bar.addWidget(self.spin_tol)
+        root.addLayout(top_bar)
+
+        # ── 圖表區 ───────────────────────────────────────────────
+        self.figure = Figure(facecolor="#121212", tight_layout={"pad": 1.5})
+        self.canvas = FigureCanvas(self.figure)
+        self.canvas.setStyleSheet("background:#121212;")
+        self.canvas.setMinimumHeight(280)
+        root.addWidget(self.canvas, 3)
+
+        # ── PASS/FAIL 卡片列 ─────────────────────────────────────
+        cards_container = QWidget()
+        cards_container.setStyleSheet("background:#121212;")
+        self._cards_layout = QHBoxLayout(cards_container)
+        self._cards_layout.setSpacing(6)
+        self._cards_layout.setContentsMargins(0, 0, 0, 0)
+        self._result_cards: Dict[str, Dict] = {}
+
+        for m in self.METRICS:
+            card = QFrame()
+            card.setStyleSheet(
+                "QFrame { background:#1C1C1C; border:0.5px solid #333;"
+                " border-radius:6px; }"
+            )
+            card_lay = QVBoxLayout(card)
+            card_lay.setContentsMargins(8, 6, 8, 6)
+            card_lay.setSpacing(2)
+
+            name_lbl = QLabel(m)
+            name_lbl.setAlignment(Qt.AlignCenter)
+            name_lbl.setStyleSheet("color:#888; font-size:11px; border:none;")
+
+            status_lbl = QLabel("--")
+            status_lbl.setAlignment(Qt.AlignCenter)
+            status_lbl.setStyleSheet("color:#555; font-size:15px; font-weight:bold; border:none;")
+
+            dev_lbl = QLabel("")
+            dev_lbl.setAlignment(Qt.AlignCenter)
+            dev_lbl.setStyleSheet("color:#555; font-size:10px; border:none;")
+
+            val_lbl = QLabel("")
+            val_lbl.setAlignment(Qt.AlignCenter)
+            val_lbl.setStyleSheet("color:#666; font-size:10px; border:none;")
+
+            card_lay.addWidget(name_lbl)
+            card_lay.addWidget(status_lbl)
+            card_lay.addWidget(dev_lbl)
+            card_lay.addWidget(val_lbl)
+
+            self._cards_layout.addWidget(card)
+            self._result_cards[m] = {
+                "frame":  card,
+                "status": status_lbl,
+                "dev":    dev_lbl,
+                "val":    val_lbl,
+            }
+
+        root.addWidget(cards_container, 0)
+
+        # ── 整體結果列 ───────────────────────────────────────────
+        overall_bar = QHBoxLayout()
+        self.lbl_overall = QLabel("等待比對中…")
+        self.lbl_overall.setAlignment(Qt.AlignCenter)
+        self.lbl_overall.setStyleSheet(
+            "font-size:15px; font-weight:bold; color:#666;"
+            " padding:6px; border:1px solid #333; border-radius:6px;"
+        )
+        overall_bar.addWidget(self.lbl_overall)
+        root.addLayout(overall_bar)
+
+    # ── 事件處理 ─────────────────────────────────────────────────
+
+    def _on_metric_click(self, metric: str):
+        self._current_metric = metric
+        for m, btn in self._metric_btns.items():
+            btn.setChecked(m == metric)
+        self._redraw_chart()
+
+    def _on_tol_changed(self, val: int):
+        self._tol_pct = float(val)
+        self._redraw_chart()
+        if self._current_ntu is not None and self._current_stats:
+            self._update_cards()
+
+    # ── 外部呼叫：主程式每幀推送 ────────────────────────────────
+
+    def update_measurement(self, ntu: Optional[int], stats: dict):
+        """
+        主程式在 update_ui() 中呼叫：
+            self.ntu_curve_page.update_measurement(ntu_val, stats)
+        ntu=None 表示未啟用比對
+        """
+        self._current_ntu   = ntu
+        self._current_stats = stats
+        self._redraw_chart()
+        self._update_cards()
+
+    # ── 重繪圖表 ─────────────────────────────────────────────────
+
+    def _redraw_chart(self):
+        m     = self._current_metric
+        tol   = self._tol_pct
+        db    = NTUstandard.STANDARD_DB
+        ntu_x = self.NTU_VALS
+
+        std_vals = [db[n][m] for n in ntu_x]
+        upper    = [v * (1 + tol / 100) for v in std_vals]
+        lower    = [v * (1 - tol / 100) for v in std_vals]
+        color    = self.METRIC_COLORS[m]
+
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.set_facecolor("#1A1A1A")
+        ax.tick_params(colors="#666", labelsize=9)
+        for sp in ax.spines.values():
+            sp.set_edgecolor("#2E2E2E")
+        ax.set_xlabel("NTU", color="#666", fontsize=9)
+        ax.set_ylabel(m, color="#666", fontsize=9)
+        ax.grid(axis="y", color="#252525", linewidth=0.6, linestyle="--")
+        ax.grid(axis="x", color="#252525", linewidth=0.4, linestyle="--")
+
+        # 容差帶（填色）
+        ax.fill_between(ntu_x, lower, upper,
+                        color=color, alpha=0.12, linewidth=0)
+        ax.plot(ntu_x, upper, color=color, alpha=0.35,
+                linewidth=1, linestyle="--")
+        ax.plot(ntu_x, lower, color=color, alpha=0.35,
+                linewidth=1, linestyle="--")
+
+        # 標準曲線
+        ax.plot(ntu_x, std_vals, color=color, linewidth=2.2,
+                marker="o", markersize=5, label=f"{m} 標準曲線")
+
+        # 當前量測落點
+        if self._current_ntu is not None and self._current_stats:
+            stat_key = self.STAT_KEY[m]
+            meas_val = self._current_stats.get(stat_key)
+            if meas_val is not None:
+                std_at_ntu = db[self._current_ntu][m]
+                margin     = std_at_ntu * tol / 100
+                in_range   = (std_at_ntu - margin) <= meas_val <= (std_at_ntu + margin)
+                dot_color  = "#00DC00" if in_range else "#E24B4A"
+                # 橫線提示量測值水平位置
+                ax.axhline(meas_val, color=dot_color, alpha=0.25,
+                           linewidth=1, linestyle=":")
+                ax.scatter([self._current_ntu], [meas_val],
+                           color=dot_color, s=90, zorder=5,
+                           label=f"量測值 {meas_val:.2f}")
+                # 標註數值
+                ax.annotate(
+                    f" {meas_val:.2f}",
+                    xy=(self._current_ntu, meas_val),
+                    color=dot_color, fontsize=9,
+                    va="center"
+                )
+
+        ax.set_xticks(ntu_x)
+        ax.set_xticklabels([str(n) for n in ntu_x])
+
+        legend = ax.legend(
+            loc="upper left",
+            facecolor="#1C1C1C",
+            edgecolor="#3A3A3A",
+            labelcolor="white",
+            fontsize=9,
+            framealpha=0.85
+        )
+
+        self.canvas.draw_idle()
+
+    # ── 更新 PASS/FAIL 卡片 ──────────────────────────────────────
+
+    def _update_cards(self):
+        if self._current_ntu is None or not self._current_stats:
+            for m, widgets in self._result_cards.items():
+                widgets["status"].setText("--")
+                widgets["dev"].setText("")
+                widgets["val"].setText("")
+                widgets["frame"].setStyleSheet(
+                    "QFrame { background:#1C1C1C; border:0.5px solid #333; border-radius:6px; }"
+                )
+            self.lbl_overall.setText("等待比對中…")
+            self.lbl_overall.setStyleSheet(
+                "font-size:15px; font-weight:bold; color:#666;"
+                " padding:6px; border:1px solid #333; border-radius:6px;"
+            )
+            return
+
+        db   = NTUstandard.STANDARD_DB
+        tol  = self._tol_pct
+        ntu  = self._current_ntu
+        all_pass = True
+
+        for m in self.METRICS:
+            stat_key = self.STAT_KEY[m]
+            meas     = self._current_stats.get(stat_key)
+            widgets  = self._result_cards[m]
+            color    = self.METRIC_COLORS[m]
+
+            if meas is None:
+                continue
+
+            std_v  = db[ntu][m]
+            margin = std_v * tol / 100
+            passed = (std_v - margin) <= meas <= (std_v + margin)
+            dev    = (meas - std_v) / std_v * 100 if std_v != 0 else 0.0
+            dev_s  = f"{dev:+.1f}%"
+
+            if not passed:
+                all_pass = False
+
+            # 卡片邊框顏色
+            border_color = "#00DC00" if passed else "#E24B4A"
+            widgets["frame"].setStyleSheet(
+                f"QFrame {{ background:#1C1C1C; border:1.5px solid {border_color};"
+                f" border-top:3px solid {border_color}; border-radius:6px; }}"
+            )
+            widgets["status"].setText("PASS" if passed else "FAIL")
+            widgets["status"].setStyleSheet(
+                f"color:{'#00DC00' if passed else '#E24B4A'};"
+                " font-size:14px; font-weight:bold; border:none;"
+            )
+            widgets["dev"].setText(dev_s)
+            widgets["dev"].setStyleSheet(
+                f"color:{'#00DC00' if passed else '#E24B4A'}; font-size:10px; border:none;"
+            )
+            widgets["val"].setText(f"{meas:.2f} / {std_v:.2f}")
+            widgets["val"].setStyleSheet("color:#888; font-size:10px; border:none;")
+
+        # 整體結果
+        if all_pass:
+            self.lbl_overall.setText(f"✅  NTU {ntu}  整體 PASS")
+            self.lbl_overall.setStyleSheet(
+                "font-size:15px; font-weight:bold; color:#00DC00;"
+                " padding:6px; border:1.5px solid #00DC00; border-radius:6px;"
+            )
+        else:
+            self.lbl_overall.setText(f"❌  NTU {ntu}  整體 FAIL")
+            self.lbl_overall.setStyleSheet(
+                "font-size:15px; font-weight:bold; color:#E24B4A;"
+                " padding:6px; border:1.5px solid #E24B4A; border-radius:6px;"
+            )
+
+
 # ─────────────────────  MainApp  ──────────────────────────────
 
 class SingleCamAnalysisApp(QMainWindow):
@@ -606,7 +933,6 @@ class SingleCamAnalysisApp(QMainWindow):
         main_layout = QHBoxLayout(main_page)
 
         left_panel = QWidget()
-        left_panel.setFixedWidth(420)
         left_layout = QVBoxLayout(left_panel)
         left_layout.setSpacing(6)
         left_layout.addWidget(self._build_camera_group())
@@ -615,6 +941,12 @@ class SingleCamAnalysisApp(QMainWindow):
         left_layout.addWidget(self._build_roi_group())
         left_layout.addWidget(self._build_record_group())
         left_layout.addStretch()
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFixedWidth(440)
+        left_scroll.setWidget(left_panel)
+        left_scroll.setStyleSheet("QScrollArea { border: none; }")
 
         right_panel  = QWidget()
         right_layout = QVBoxLayout(right_panel)
@@ -637,14 +969,20 @@ class SingleCamAnalysisApp(QMainWindow):
         self.image_label.roi_selected.connect(self.on_roi_dragged)
         right_layout.addWidget(self.image_label, 1)  # stretch=1 讓 label 充滿剩余空間
 
-        main_layout.addWidget(left_panel)
+        main_layout.addWidget(left_scroll)
         main_layout.addWidget(right_panel, 1)
 
         # ── Tab 2：即時折線圖 ────────────────────────────────
         self.chart_page = ChartPage()
 
-        self.tab_widget.addTab(main_page,       "📷  主畫面")
-        self.tab_widget.addTab(self.chart_page, "📈  即時折線圖")
+        self.ntu_curve_page = NTUCurvePage()
+
+        self.tab_widget.addTab(main_page,           "📷  主畫面")
+        self.tab_widget.addTab(self.chart_page,     "📈  即時折線圖")
+        self.tab_widget.addTab(self.ntu_curve_page, "📊  NTU 曲線比對")
+
+
+
 
     def _grp(self, title):
         g = QGroupBox(title)
@@ -717,6 +1055,8 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_ram = lbl("RAM: --%")
         self.lbl_roi_mode = lbl("分析模式: 全圖")
         self.lbl_roi_mode.setStyleSheet("color: #90CAF9;")
+        self.lbl_ntu_status = lbl("NTU 比對: (未啟用)")
+        self.lbl_ntu_status.setStyleSheet("color: #90CAF9; font-weight: bold;")
 
         widgets = [
             self.lbl_r,         self.lbl_h,
@@ -726,6 +1066,7 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_exposure,  self.lbl_wb,
             self.lbl_res,       None,
             self.lbl_roi_mode,  None,
+            self.lbl_ntu_status,None,
             self.lbl_fps,       None,
             self.lbl_cpu,       self.lbl_ram,
         ]
@@ -762,6 +1103,13 @@ class SingleCamAnalysisApp(QMainWindow):
         self.spin_exposure = row_spin("曝光 (-15~0):", -15, 0, 1, -6, self.set_exposure)
         self.spin_wb       = row_spin("白平衡 (K):",  2000, 10000, 100, 4600, self.set_white_balance)
         self.spin_fps      = row_spin("目標 FPS:",    1, 120, 1, 30, self.set_fps)
+        
+        ntu_lay = QHBoxLayout()
+        ntu_lay.addWidget(QLabel("NTU 比對標準:"))
+        self.combo_ntu = QComboBox()
+        self.combo_ntu.addItems(["不比對", "0", "20", "50", "100", "200"])
+        ntu_lay.addWidget(self.combo_ntu, 1)
+        lay.addLayout(ntu_lay)
         
         # 參數保留按鈕
         self.btn_save_config = QPushButton("💾 參數保留")
@@ -1345,6 +1693,43 @@ class SingleCamAnalysisApp(QMainWindow):
             f"DESC: {desc_en}"
         ]
 
+        # NTU 比對
+        ntu_val_str = self.combo_ntu.currentText()
+        if ntu_val_str.isdigit():
+            ntu_val = int(ntu_val_str)
+            try:
+                report = NTUstandard.check_ntu(
+                    ntu=ntu_val,
+                    intensity=stats['Intensity'],
+                    luminance=stats['L'],
+                    r=stats['R'],
+                    g=stats['G'],
+                    b=stats['B'],
+                    h=stats['H'],
+                    s=stats['S']
+                )
+                if report.overall_pass:
+                    ntu_status_text = f"✅ NTU {ntu_val} 達標"
+                    ntu_color = "#00DC00"
+                    text_lines.append(f"NTU {ntu_val}: PASS")
+                else:
+                    failed_metrics = [r.metric for r in report.results if not r.passed]
+                    ntu_status_text = f"❌ NTU {ntu_val} 未達標 ({','.join(failed_metrics)})"
+                    ntu_color = "#FF4040"
+                    text_lines.append(f"NTU {ntu_val}: FAIL")
+            except Exception:
+                ntu_status_text = "NTU 錯誤"
+                ntu_color = "#FF4040"
+                
+            self.lbl_ntu_status.setText(ntu_status_text)
+            self.lbl_ntu_status.setStyleSheet(f"color: {ntu_color}; font-weight: bold; font-size: 13px; padding: 3px;")
+            # ── 推送到曲線比對頁 ──────────────────────────────────
+            self.ntu_curve_page.update_measurement(ntu_val, stats)
+        else:
+            self.lbl_ntu_status.setText("NTU 比對: (未啟用)")
+            self.lbl_ntu_status.setStyleSheet(f"color: #90CAF9; font-weight: bold; font-size: 13px; padding: 3px;")
+            self.ntu_curve_page.update_measurement(None, stats)
+
         font_scale = max(0.3, w_img / 1600.0 - 0.2)
         thick      = 1 if w_img < 800 else 2
 
@@ -1489,6 +1874,7 @@ class SingleCamAnalysisApp(QMainWindow):
             if "exposure" in conf: self.spin_exposure.setValue(conf["exposure"])
             if "wb" in conf:       self.spin_wb.setValue(conf["wb"])
             if "fps" in conf:      self.spin_fps.setValue(conf["fps"])
+            if "ntu_std" in conf:  self.combo_ntu.setCurrentText(str(conf["ntu_std"]))
 
             # 記錄設定
             if "filename_prefix" in conf: self.edit_filename.setText(conf["filename_prefix"])
@@ -1528,6 +1914,7 @@ class SingleCamAnalysisApp(QMainWindow):
             "exposure": self.spin_exposure.value(),
             "wb":       self.spin_wb.value(),
             "fps":      self.spin_fps.value(),
+            "ntu_std":  self.combo_ntu.currentText(),
             "filename_prefix":     self.edit_filename.text(),
             "screenshot_enabled":  self.chk_screenshot.isChecked(),
             "screenshot_interval": self.spin_shot_interval.value(),
