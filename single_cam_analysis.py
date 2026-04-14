@@ -8,6 +8,7 @@ import time
 import psutil
 import logging
 from datetime import datetime
+import json
 
 logging.basicConfig(level=logging.DEBUG,
                     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -29,6 +30,9 @@ from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+import matplotlib
+matplotlib.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'SimHei', 'Arial']
+matplotlib.rcParams['axes.unicode_minus'] = False
 
 
 # ─────────────────────  CameraThread  ──────────────────────────
@@ -544,11 +548,12 @@ class SingleCamAnalysisApp(QMainWindow):
             self._cli = None
 
         self._setup_ui()
-
         self.timer_hw = QTimer(self)
         self.timer_hw.timeout.connect(self.update_hw_stats)
         self.timer_hw.start(1000)
-
+        
+        # 載入預設設定
+        QTimer.singleShot(100, self.load_config)
         QTimer.singleShot(200, self.auto_connect)
 
     # ───────────────── UI 建立 ──────────────────────────────────
@@ -561,14 +566,15 @@ class SingleCamAnalysisApp(QMainWindow):
             QTabBar::tab {
                 background: #1E1E1E;
                 color: #888;
-                padding: 8px 22px;
+                padding: 10px 25px;
                 border: none;
                 border-bottom: 2px solid transparent;
-                font-size: 13px;
-                min-width: 100px;
+                font-size: 15px;
+                font-weight: bold;
+                min-width: 120px;
             }
             QTabBar::tab:selected {
-                color: #E0E0E0;
+                color: #FFFFFF;
                 border-bottom: 2px solid #378ADD;
                 background: #121212;
             }
@@ -581,7 +587,7 @@ class SingleCamAnalysisApp(QMainWindow):
         main_layout = QHBoxLayout(main_page)
 
         left_panel = QWidget()
-        left_panel.setFixedWidth(360)
+        left_panel.setFixedWidth(420)
         left_layout = QVBoxLayout(left_panel)
         left_layout.setSpacing(6)
         left_layout.addWidget(self._build_camera_group())
@@ -596,7 +602,7 @@ class SingleCamAnalysisApp(QMainWindow):
 
         self.lbl_mode_hint = QLabel("🟢 模式：框選納入 (Include)")
         self.lbl_mode_hint.setStyleSheet(
-            "color: #00DC00; font-size: 13px; padding: 2px 6px;"
+            "color: #00DC00; font-size: 15px; font-weight: bold; padding: 4px 6px;"
         )
         right_layout.addWidget(self.lbl_mode_hint)
 
@@ -624,8 +630,8 @@ class SingleCamAnalysisApp(QMainWindow):
     def _grp(self, title):
         g = QGroupBox(title)
         g.setStyleSheet(
-            "QGroupBox { border: 1px solid #333; margin-top: 10px; font-weight: bold; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }"
+            "QGroupBox { border: 1px solid #444; margin-top: 15px; font-weight: bold; font-size: 16px; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; color: #90CAF9; }"
         )
         return g
 
@@ -671,7 +677,7 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_main = QLabel("顏色: --")
         self.lbl_main.setAlignment(Qt.AlignCenter)
         self.lbl_main.setStyleSheet(
-            "font-size: 17px; font-weight: bold; padding: 8px; border: 1px solid #444;"
+            "font-size: 14px; font-weight: bold; padding: 6px; border: 1px solid #444;"
         )
         self.lbl_main.setMinimumHeight(48)
         lay.addWidget(self.lbl_main, 0, 0, 1, 2)
@@ -736,6 +742,15 @@ class SingleCamAnalysisApp(QMainWindow):
         self.spin_exposure = row_spin("曝光 (-15~0):", -15, 0, 1, -6, self.set_exposure)
         self.spin_wb       = row_spin("白平衡 (K):",  2000, 10000, 100, 4600, self.set_white_balance)
         self.spin_fps      = row_spin("目標 FPS:",    1, 120, 1, 30, self.set_fps)
+        
+        # 參數保留按鈕
+        self.btn_save_config = QPushButton("💾 參數保留")
+        self.btn_save_config.setStyleSheet(
+            "background-color: #378ADD; color: white; font-weight: bold; padding: 6px;"
+        )
+        self.btn_save_config.clicked.connect(self.manual_save_config)
+        lay.addWidget(self.btn_save_config)
+        
         return grp
 
     def _build_roi_group(self):
@@ -800,7 +815,7 @@ class SingleCamAnalysisApp(QMainWindow):
         shot_row = QHBoxLayout()
         self.chk_screenshot = QCheckBox("同時儲存截圖")
         self.chk_screenshot.setChecked(True)
-        self.chk_screenshot.setStyleSheet("color: #80DEEA; font-size: 13px;")
+        self.chk_screenshot.setStyleSheet("color: #80DEEA; font-size: 15px; font-weight: bold;")
         shot_row.addWidget(self.chk_screenshot)
 
         shot_row.addWidget(QLabel("每"))
@@ -1340,7 +1355,7 @@ class SingleCamAnalysisApp(QMainWindow):
         text_color = "#000000" if stats['L'] > 55 else "#FFFFFF"
         self.lbl_main.setText(f"{hex_color}   {desc_zh}")
         self.lbl_main.setStyleSheet(f"""
-            font-size: 17px; font-weight: bold; padding: 8px;
+            font-size: 14px; font-weight: bold; padding: 6px;
             border: 1px solid #444;
             background-color: {hex_color};
             color: {text_color};
@@ -1433,9 +1448,98 @@ class SingleCamAnalysisApp(QMainWindow):
             self._cli.print_summary()
         event.accept()
 
+    # ───────────────── 參數儲存與載入 ───────────────────────────
+
+    def manual_save_config(self):
+        self.save_config()
+        QMessageBox.information(self, "成功", "目前的參數已保留，下次開啟將會自動載回。")
+
+    def load_config(self):
+        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "default.json")
+        if not os.path.exists(config_path):
+            logging.info("未找到預設設定檔 default.json，將使用程式預設值。")
+            return
+
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                conf = json.load(f)
+
+            # 影像控制
+            if "exposure" in conf: self.spin_exposure.setValue(conf["exposure"])
+            if "wb" in conf:       self.spin_wb.setValue(conf["wb"])
+            if "fps" in conf:      self.spin_fps.setValue(conf["fps"])
+
+            # 記錄設定
+            if "filename_prefix" in conf: self.edit_filename.setText(conf["filename_prefix"])
+            if "screenshot_enabled" in conf: self.chk_screenshot.setChecked(conf["screenshot_enabled"])
+            if "screenshot_interval" in conf: self.spin_shot_interval.setValue(conf["screenshot_interval"])
+
+            # ROI 設定
+            if "roi_include" in conf:
+                ri = conf["roi_include"]
+                self.spin_roi_x.setValue(ri.get("x", 0))
+                self.spin_roi_y.setValue(ri.get("y", 0))
+                self.spin_roi_w.setValue(ri.get("w", 9999))
+                self.spin_roi_h.setValue(ri.get("h", 9999))
+                self.roi_applied = ri.get("applied", False)
+                if self.roi_applied:
+                    self.lbl_inc_info.setText(f"X{ri['x']} Y{ri['y']}  {ri['w']}×{ri['h']}")
+
+            if "roi_exclude" in conf:
+                re = conf["roi_exclude"]
+                self.excl_x = re.get("x", 0)
+                self.excl_y = re.get("y", 0)
+                self.excl_w = re.get("w", 0)
+                self.excl_h = re.get("h", 0)
+                self.excl_applied = re.get("applied", False)
+                if self.excl_applied:
+                    self.lbl_exc_info.setText(f"X{self.excl_x} Y{self.excl_y}  {self.excl_w}×{self.excl_h}")
+
+            self._update_roi_mode_label()
+            logging.info("已載入設定檔 default.json")
+        except Exception as e:
+            logging.warning(f"載入設定檔失敗: {e}")
+
+    def save_config(self):
+        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "default.json")
+        conf = {
+            "exposure": self.spin_exposure.value(),
+            "wb":       self.spin_wb.value(),
+            "fps":      self.spin_fps.value(),
+            "filename_prefix":     self.edit_filename.text(),
+            "screenshot_enabled":  self.chk_screenshot.isChecked(),
+            "screenshot_interval": self.spin_shot_interval.value(),
+            "roi_include": {
+                "x": self.spin_roi_x.value(),
+                "y": self.spin_roi_y.value(),
+                "w": self.spin_roi_w.value(),
+                "h": self.spin_roi_h.value(),
+                "applied": self.roi_applied
+            },
+            "roi_exclude": {
+                "x": self.excl_x,
+                "y": self.excl_y,
+                "w": self.excl_w,
+                "h": self.excl_h,
+                "applied": self.excl_applied
+            }
+        }
+        try:
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(conf, f, indent=4, ensure_ascii=False)
+            logging.info("設定已自動儲存至 default.json")
+        except Exception as e:
+            logging.warning(f"儲存設定檔失敗: {e}")
+
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    
+    # 全域字體加大 (微軟正黑體或預設)
+    font = app.font()
+    font.setPointSize(11)
+    app.setFont(font)
+    
     window = SingleCamAnalysisApp()
     window.show()
     sys.exit(app.exec_())
