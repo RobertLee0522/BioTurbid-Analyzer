@@ -605,12 +605,12 @@ class SingleCamAnalysisApp(QMainWindow):
         self.image_label.setStyleSheet(
             "background-color: #000; border: 2px solid #555;"
         )
-        # 設為 Ignored：讓 label 忽略 pixmap 的 sizeHint，
-        # 由 layout 決定大小，防止每幀畫面越放越大的正回饋問題
+        # QSizePolicy.Ignored：label 大小由 layout 決定，忽略 pixmap sizeHint
+        # 防止每幀 scaled(label.size) -> label變大 -> 下幀更大的正回饋
         self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.image_label.setMinimumSize(320, 240)
+        self.image_label.setMinimumSize(640, 480)
         self.image_label.roi_selected.connect(self.on_roi_dragged)
-        right_layout.addWidget(self.image_label)
+        right_layout.addWidget(self.image_label, 1)  # stretch=1 讓 label 充滿剩余空間
 
         main_layout.addWidget(left_panel)
         main_layout.addWidget(right_panel, 1)
@@ -858,6 +858,8 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_inc_info.setText(f"X{x} Y{y}  {w}×{h}")
             if self.stream_thread:
                 self.stream_thread.set_roi(x, y, w, h, True)
+            # ROI 已切入，移除畫面上的綠色框選取區
+            self.image_label.clear_include_rect()
         else:
             self.excl_applied = True
             self.excl_x = x; self.excl_y = y
@@ -865,6 +867,7 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_exc_info.setText(f"X{x} Y{y}  {w}×{h}")
             if self.stream_thread:
                 self.stream_thread.set_excl(x, y, w, h, True)
+            # 保留紅框：提醒使用者排除區域的位置
         self._update_roi_mode_label()
 
     def reset_roi(self):
@@ -1307,17 +1310,29 @@ class SingleCamAnalysisApp(QMainWindow):
             f"DESC: {desc_en}"
         ]
 
-        font_scale = max(0.5, w_img / 1600.0)
+        font_scale = max(0.3, w_img / 1600.0 - 0.2)
         thick      = 1 if w_img < 800 else 2
-        line_h     = int(30 * (w_img / 1280.0 + 0.6))
-        rect_w     = int(350 * (w_img / 1280.0 + 0.6))
-        rect_h     = len(text_lines) * line_h + 15
+
+        # 依文字實際寬度自動計算背景框大小——截齊文字不多留空白
+        pad_x, pad_y = 8, 6
+        line_h_list  = []
+        text_w_list  = []
+        for ln in text_lines:
+            (tw, th), baseline = cv2.getTextSize(ln, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thick)
+            text_w_list.append(tw)
+            line_h_list.append(th + baseline)
+
+        max_text_w = max(text_w_list) if text_w_list else 100
+        line_h     = max(line_h_list)  if line_h_list else 20
+        rect_w     = max_text_w + pad_x * 2 + 15   # 15 = left margin
+        rect_h     = len(text_lines) * (line_h + 5) + pad_y * 2
 
         cv2.rectangle(overlay, (0, 0), (rect_w, rect_h), (0, 0, 0), -1)
         cv2.addWeighted(overlay, 0.45, bgr_img, 0.55, 0, bgr_img)
 
         for i, line in enumerate(text_lines):
-            cv2.putText(bgr_img, line, (15, 30 + i * line_h),
+            y_pos = pad_y + (i + 1) * (line_h + 5)
+            cv2.putText(bgr_img, line, (pad_x + 7, y_pos),
                         cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thick, cv2.LINE_AA)
 
         self._latest_frame = bgr_img.copy()
@@ -1391,8 +1406,11 @@ class SingleCamAnalysisApp(QMainWindow):
         h, w, ch = bgr_img.shape
         rgb_img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
         qimg = QImage(rgb_img.data, w, h, ch * w, QImage.Format_RGB888).copy()
+        # 用 contentsRect() 取得 layout 分配給 label 的實際可用大小，
+        # 不受 pixmap 的 sizeHint 影響，從根本悰斷放大迴圈
+        cr   = self.image_label.contentsRect()
         pix  = QPixmap.fromImage(qimg).scaled(
-            self.image_label.width(), self.image_label.height(),
+            cr.width(), cr.height(),
             Qt.KeepAspectRatio, Qt.SmoothTransformation
         )
         self.image_label.setPixmapContext(pix, w, h)
