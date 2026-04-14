@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QGroupBox, QSpinBox, QMessageBox,
     QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton,
-    QCheckBox, QTabWidget
+    QCheckBox, QTabWidget, QSizePolicy
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint
 from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
@@ -605,7 +605,10 @@ class SingleCamAnalysisApp(QMainWindow):
         self.image_label.setStyleSheet(
             "background-color: #000; border: 2px solid #555;"
         )
-        self.image_label.setMinimumSize(640, 480)
+        # 設為 Ignored：讓 label 忽略 pixmap 的 sizeHint，
+        # 由 layout 決定大小，防止每幀畫面越放越大的正回饋問題
+        self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.image_label.setMinimumSize(320, 240)
         self.image_label.roi_selected.connect(self.on_roi_dragged)
         right_layout.addWidget(self.image_label)
 
