@@ -1,6 +1,7 @@
 import sys
 import os
 import csv
+import collections
 import numpy as np
 import cv2
 import time
@@ -21,10 +22,13 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QGroupBox, QSpinBox, QMessageBox,
     QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton,
-    QCheckBox                                          # ← 新增
+    QCheckBox, QTabWidget
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint
 from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
+
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.figure import Figure
 
 
 # ─────────────────────  CameraThread  ──────────────────────────
@@ -46,12 +50,10 @@ class CameraThread(QThread):
         self.excl_w = 0; self.excl_h = 0
         self.apply_excl_flag = False
 
-        # 輸出縮放尺寸（None = 不縮放，保持原生）
         self.output_w = None
         self.output_h = None
 
     def set_output_size(self, w, h):
-        """設定輸出縮放尺寸。w/h 為 None 表示不縮放。"""
         self.output_w = w
         self.output_h = h
 
@@ -133,7 +135,6 @@ class CameraThread(QThread):
             exp_val = self.cam.get(cv2.CAP_PROP_EXPOSURE)
             wb_val  = self.cam.get(cv2.CAP_PROP_WB_TEMPERATURE)
 
-            # ── 等比例縮放輸出（統計已算完，縮放只影響顯示與截圖） ──
             out_frame = proc_bgr
             if self.output_w and self.output_h:
                 out_frame = cv2.resize(proc_bgr, (self.output_w, self.output_h),
@@ -283,6 +284,223 @@ class ROIDrawLabel(QLabel):
             painter.drawRect(QRect(self.start_pt, self.end_pt).normalized())
 
 
+# ─────────────────────  ChartPage  ─────────────────────────────
+
+class ChartPage(QWidget):
+    """即時折線圖頁面，同時顯示 Intensity / H / S / L 四條線。"""
+
+    SERIES = {
+        "Intensity": {"color": "#EF9F27", "ls": "-",  "stat_key": "Intensity"},
+        "H (°)":     {"color": "#1D9E75", "ls": "--", "stat_key": "H"},
+        "S (%)":     {"color": "#378ADD", "ls": ":",  "stat_key": "S"},
+        "L (%)":     {"color": "#D85A30", "ls": "-.", "stat_key": "L"},
+    }
+    MAX_BUFFER = 600   # 最多保留的幀數
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._buf_size = 120
+        self._paused   = False
+
+        self._data = {k: collections.deque(maxlen=self.MAX_BUFFER)
+                      for k in self.SERIES}
+
+        self._setup_ui()
+        self._init_chart()
+
+    # ── UI 建立 ─────────────────────────────────────────────────
+
+    def _setup_ui(self):
+        self.setStyleSheet("background-color: #121212; color: #E0E0E0;")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        # 工具列
+        ctrl = QHBoxLayout()
+        ctrl.addWidget(QLabel("顯示最近:"))
+        self.spin_buf = QSpinBox()
+        self.spin_buf.setRange(20, self.MAX_BUFFER)
+        self.spin_buf.setValue(self._buf_size)
+        self.spin_buf.setSingleStep(20)
+        self.spin_buf.setSuffix(" 幀")
+        self.spin_buf.setFixedWidth(100)
+        self.spin_buf.setStyleSheet(
+            "QSpinBox { background:#1E1E1E; color:#E0E0E0; border:1px solid #444; padding:3px; }"
+        )
+        self.spin_buf.valueChanged.connect(lambda v: setattr(self, '_buf_size', v))
+        ctrl.addWidget(self.spin_buf)
+        ctrl.addStretch()
+
+        btn_style = (
+            "QPushButton { background:#1E1E1E; color:#E0E0E0; border:1px solid #444;"
+            " border-radius:4px; padding:5px 14px; }"
+            "QPushButton:hover { background:#2A2A2A; }"
+            "QPushButton:pressed { background:#333; }"
+        )
+
+        self.btn_pause = QPushButton("⏸  暫停")
+        self.btn_pause.setFixedWidth(100)
+        self.btn_pause.setStyleSheet(btn_style)
+        self.btn_pause.clicked.connect(self._toggle_pause)
+        ctrl.addWidget(self.btn_pause)
+
+        self.btn_clear = QPushButton("清空")
+        self.btn_clear.setFixedWidth(70)
+        self.btn_clear.setStyleSheet(btn_style)
+        self.btn_clear.clicked.connect(self._clear_data)
+        ctrl.addWidget(self.btn_clear)
+
+        layout.addLayout(ctrl)
+
+        # 數值卡片列
+        card_row = QHBoxLayout()
+        card_row.setSpacing(8)
+        self._val_labels = {}
+        for name, cfg in self.SERIES.items():
+            color = cfg["color"]
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{ background:#1C1C1C; border:0.5px solid #333;"
+                f" border-top: 3px solid {color}; border-radius:6px; }}"
+            )
+            cly = QVBoxLayout(card)
+            cly.setContentsMargins(10, 8, 10, 8)
+            cly.setSpacing(3)
+            name_lbl = QLabel(name)
+            name_lbl.setStyleSheet("color:#888; font-size:11px; border:none;")
+            val_lbl = QLabel("--")
+            val_lbl.setStyleSheet(
+                f"color:{color}; font-size:22px; font-weight:bold; border:none;"
+            )
+            cly.addWidget(name_lbl)
+            cly.addWidget(val_lbl)
+            self._val_labels[name] = val_lbl
+            card_row.addWidget(card)
+
+        layout.addLayout(card_row)
+
+        # matplotlib canvas
+        self.figure = Figure(facecolor="#121212", tight_layout={"pad": 1.2})
+        self.canvas = FigureCanvas(self.figure)
+        self.canvas.setStyleSheet("background:#121212;")
+        layout.addWidget(self.canvas, 1)
+
+    def _init_chart(self):
+        self.figure.clear()
+        self.ax = self.figure.add_subplot(111)
+        ax = self.ax
+
+        ax.set_facecolor("#1A1A1A")
+        ax.tick_params(colors="#777", labelsize=9)
+        for spine in ax.spines.values():
+            spine.set_edgecolor("#2E2E2E")
+        ax.set_xlabel("幀", color="#666", fontsize=9)
+        ax.set_ylabel("數值", color="#666", fontsize=9)
+        ax.grid(axis="y", color="#252525", linewidth=0.6, linestyle="--")
+        ax.grid(axis="x", color="#1E1E1E", linewidth=0.4)
+
+        self._lines = {}
+        dummy = [0]
+        for name, cfg in self.SERIES.items():
+            line, = ax.plot(
+                dummy, dummy,
+                lw=1.6,
+                color=cfg["color"],
+                linestyle=cfg["ls"],
+                label=name,
+                alpha=0.9
+            )
+            self._lines[name] = line
+
+        legend = ax.legend(
+            loc="upper left",
+            facecolor="#1C1C1C",
+            edgecolor="#3A3A3A",
+            labelcolor="white",
+            fontsize=9,
+            framealpha=0.85
+        )
+
+        self.canvas.draw()
+
+    # ── 控制方法 ─────────────────────────────────────────────────
+
+    def _toggle_pause(self):
+        self._paused = not self._paused
+        if self._paused:
+            self.btn_pause.setText("▶  繼續")
+            self.btn_pause.setStyleSheet(
+                "QPushButton { background:#1B3A1B; color:#66BB6A; border:1px solid #2E7D32;"
+                " border-radius:4px; padding:5px 14px; }"
+            )
+        else:
+            self.btn_pause.setText("⏸  暫停")
+            self.btn_pause.setStyleSheet(
+                "QPushButton { background:#1E1E1E; color:#E0E0E0; border:1px solid #444;"
+                " border-radius:4px; padding:5px 14px; }"
+                "QPushButton:hover { background:#2A2A2A; }"
+            )
+
+    def _clear_data(self):
+        for dq in self._data.values():
+            dq.clear()
+        for lbl in self._val_labels.values():
+            lbl.setText("--")
+        self._redraw()
+
+    # ── 資料推入（由主視窗呼叫） ─────────────────────────────────
+
+    def push_stats(self, stats: dict):
+        if self._paused:
+            return
+        for name, cfg in self.SERIES.items():
+            val = stats.get(cfg["stat_key"], 0.0)
+            self._data[name].append(float(val) if val is not None else 0.0)
+        self._redraw()
+
+    # ── 重繪 ─────────────────────────────────────────────────────
+
+    def _redraw(self):
+        n   = self._buf_size
+        ax  = self.ax
+        y_all = []
+
+        for name, line in self._lines.items():
+            buf    = list(self._data[name])
+            recent = buf[-n:] if len(buf) > n else buf
+            if not recent:
+                line.set_data([], [])
+                continue
+            xs = list(range(len(recent)))
+            line.set_data(xs, recent)
+            y_all.extend(recent)
+
+            # 更新數值卡片
+            v   = recent[-1]
+            key = self.SERIES[name]["stat_key"]
+            if key == "H":
+                txt = f"{v:.1f}°"
+            elif key in ("S", "L"):
+                txt = f"{v:.1f}%"
+            else:
+                txt = f"{v:.1f}"
+            self._val_labels[name].setText(txt)
+
+        # Y 軸自動範圍
+        if y_all:
+            ymin = min(y_all)
+            ymax = max(y_all)
+            pad  = max((ymax - ymin) * 0.12, 2.0)
+            ax.set_ylim(ymin - pad, ymax + pad)
+
+        # X 軸範圍
+        total = max(len(list(self._data["Intensity"])), 1)
+        ax.set_xlim(0, max(min(n, total) - 1, 1))
+
+        self.canvas.draw_idle()
+
+
 # ─────────────────────  MainApp  ──────────────────────────────
 
 class SingleCamAnalysisApp(QMainWindow):
@@ -301,13 +519,11 @@ class SingleCamAnalysisApp(QMainWindow):
         self.excl_x = 0; self.excl_y = 0
         self.excl_w = 0; self.excl_h = 0
 
-        # 輸出縮放（None = 原生不縮放）
         self._output_w  = None
         self._output_h  = None
         self._native_w  = 0
         self._native_h  = 0
 
-        # 記錄狀態
         self._recording      = False
         self._csv_file       = None
         self._csv_writer     = None
@@ -315,11 +531,9 @@ class SingleCamAnalysisApp(QMainWindow):
         self._screenshot_dir = ""
         self._latest_frame   = None
 
-        # CLI 監控（與 PyQt UI 並行輸出到終端機）
         try:
             from cli_monitor import CLIMonitor
             import argparse
-            # 讀取命令列參數（-v / --verbose）
             _p = argparse.ArgumentParser(add_help=False)
             _p.add_argument("--verbose", "-v", action="store_true")
             _p.add_argument("--change-only", action="store_true")
@@ -339,15 +553,36 @@ class SingleCamAnalysisApp(QMainWindow):
     # ───────────────── UI 建立 ──────────────────────────────────
 
     def _setup_ui(self):
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QHBoxLayout(central_widget)
+        # ── Tab 容器 ──────────────────────────────────────────
+        self.tab_widget = QTabWidget()
+        self.tab_widget.setStyleSheet("""
+            QTabWidget::pane  { border: none; }
+            QTabBar::tab {
+                background: #1E1E1E;
+                color: #888;
+                padding: 8px 22px;
+                border: none;
+                border-bottom: 2px solid transparent;
+                font-size: 13px;
+                min-width: 100px;
+            }
+            QTabBar::tab:selected {
+                color: #E0E0E0;
+                border-bottom: 2px solid #378ADD;
+                background: #121212;
+            }
+            QTabBar::tab:hover { color: #CCC; background: #252525; }
+        """)
+        self.setCentralWidget(self.tab_widget)
+
+        # ── Tab 1：主畫面 ──────────────────────────────────────
+        main_page   = QWidget()
+        main_layout = QHBoxLayout(main_page)
 
         left_panel = QWidget()
         left_panel.setFixedWidth(360)
         left_layout = QVBoxLayout(left_panel)
         left_layout.setSpacing(6)
-
         left_layout.addWidget(self._build_camera_group())
         left_layout.addWidget(self._build_stats_group())
         left_layout.addWidget(self._build_ctrl_group())
@@ -355,16 +590,20 @@ class SingleCamAnalysisApp(QMainWindow):
         left_layout.addWidget(self._build_record_group())
         left_layout.addStretch()
 
-        right_panel = QWidget()
+        right_panel  = QWidget()
         right_layout = QVBoxLayout(right_panel)
 
         self.lbl_mode_hint = QLabel("🟢 模式：框選納入 (Include)")
-        self.lbl_mode_hint.setStyleSheet("color: #00DC00; font-size: 13px; padding: 2px 6px;")
+        self.lbl_mode_hint.setStyleSheet(
+            "color: #00DC00; font-size: 13px; padding: 2px 6px;"
+        )
         right_layout.addWidget(self.lbl_mode_hint)
 
         self.image_label = ROIDrawLabel("無影像")
         self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setStyleSheet("background-color: #000; border: 2px solid #555;")
+        self.image_label.setStyleSheet(
+            "background-color: #000; border: 2px solid #555;"
+        )
         self.image_label.setMinimumSize(640, 480)
         self.image_label.roi_selected.connect(self.on_roi_dragged)
         right_layout.addWidget(self.image_label)
@@ -372,10 +611,18 @@ class SingleCamAnalysisApp(QMainWindow):
         main_layout.addWidget(left_panel)
         main_layout.addWidget(right_panel, 1)
 
+        # ── Tab 2：即時折線圖 ────────────────────────────────
+        self.chart_page = ChartPage()
+
+        self.tab_widget.addTab(main_page,       "📷  主畫面")
+        self.tab_widget.addTab(self.chart_page, "📈  即時折線圖")
+
     def _grp(self, title):
         g = QGroupBox(title)
-        g.setStyleSheet("QGroupBox { border: 1px solid #333; margin-top: 10px; font-weight: bold; }"
-                        "QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }")
+        g.setStyleSheet(
+            "QGroupBox { border: 1px solid #333; margin-top: 10px; font-weight: bold; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }"
+        )
         return g
 
     def _build_camera_group(self):
@@ -389,7 +636,6 @@ class SingleCamAnalysisApp(QMainWindow):
         row.addWidget(self.combo_cams, 1)
         row.addWidget(self.btn_scan)
 
-        # 解析度選單
         res_row = QHBoxLayout()
         res_row.addWidget(QLabel("解析度:"))
         self.combo_res = QComboBox()
@@ -418,7 +664,6 @@ class SingleCamAnalysisApp(QMainWindow):
         grp = self._grp("即時影像統計資料")
         lay = QGridLayout(grp)
 
-        # ── 主色塊顯示（Row 0，橫跨兩欄） ──
         self.lbl_main = QLabel("顏色: --")
         self.lbl_main.setAlignment(Qt.AlignCenter)
         self.lbl_main.setStyleSheet(
@@ -444,9 +689,9 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_roi_mode.setStyleSheet("color: #90CAF9;")
 
         widgets = [
-            self.lbl_r,        self.lbl_h,
-            self.lbl_g,        self.lbl_s,
-            self.lbl_b,        self.lbl_l,
+            self.lbl_r,         self.lbl_h,
+            self.lbl_g,         self.lbl_s,
+            self.lbl_b,         self.lbl_l,
             self.lbl_intensity, None,
             self.lbl_exposure,  self.lbl_wb,
             self.lbl_res,       None,
@@ -454,7 +699,7 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_fps,       None,
             self.lbl_cpu,       self.lbl_ram,
         ]
-        row = 1   # 從 1 開始，Row 0 已被 lbl_main 佔用
+        row = 1
         for i in range(0, len(widgets), 2):
             left_w  = widgets[i]
             right_w = widgets[i+1] if i+1 < len(widgets) else None
@@ -541,7 +786,6 @@ class SingleCamAnalysisApp(QMainWindow):
         grp = self._grp("數值記錄")
         lay = QVBoxLayout(grp)
 
-        # 檔名前綴
         fn_row = QHBoxLayout()
         fn_row.addWidget(QLabel("檔名前綴:"))
         self.edit_filename = QLineEdit("measurement")
@@ -549,14 +793,12 @@ class SingleCamAnalysisApp(QMainWindow):
         fn_row.addWidget(self.edit_filename)
         lay.addLayout(fn_row)
 
-        # ── 截圖選項 ──────────────────────────────────────────
         shot_row = QHBoxLayout()
         self.chk_screenshot = QCheckBox("同時儲存截圖")
         self.chk_screenshot.setChecked(True)
         self.chk_screenshot.setStyleSheet("color: #80DEEA; font-size: 13px;")
         shot_row.addWidget(self.chk_screenshot)
 
-        # 截圖間隔
         shot_row.addWidget(QLabel("每"))
         self.spin_shot_interval = QSpinBox()
         self.spin_shot_interval.setRange(1, 9999)
@@ -567,7 +809,6 @@ class SingleCamAnalysisApp(QMainWindow):
         shot_row.addWidget(QLabel("筆截一張"))
         lay.addLayout(shot_row)
 
-        # 截圖資料夾提示
         self.lbl_shot_dir = QLabel("截圖位置: —")
         self.lbl_shot_dir.setStyleSheet("color: #546E7A; font-size: 11px;")
         self.lbl_shot_dir.setWordWrap(True)
@@ -585,7 +826,9 @@ class SingleCamAnalysisApp(QMainWindow):
         lay.addWidget(self.lbl_record_count)
 
         self.btn_record = QPushButton("▶ 開始記錄")
-        self.btn_record.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;")
+        self.btn_record.setStyleSheet(
+            "background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;"
+        )
         self.btn_record.clicked.connect(self.toggle_record)
         lay.addWidget(self.btn_record)
 
@@ -702,19 +945,17 @@ class SingleCamAnalysisApp(QMainWindow):
         m = re.search(r'\[(\d+)\]', txt)
         if not m: return
         idx = int(m.group(1))
-        self.cam = cv2.VideoCapture(idx, cv2.CAP_DSHOW) if sys.platform == 'win32' else cv2.VideoCapture(idx)
+        self.cam = (cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+                    if sys.platform == 'win32' else cv2.VideoCapture(idx))
         if not self.cam.isOpened():
             QMessageBox.warning(self, "錯誤", "無法打開相機"); return
 
-        # ── 讀取相機原生解析度（不強制設定） ──
         cw = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
         ch = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self._native_w = cw   # 記住原生，供縮放計算用
+        self._native_w = cw
         self._native_h = ch
         self.spin_roi_w.setValue(cw); self.spin_roi_h.setValue(ch)
 
-        # ── 從原生解析度等比例縮放產生選單 ──
-        # 縮放分母：1(原生), 2, 3, 4, 6, 8 ...，只要縮放後寬 >= 160
         self.combo_res.blockSignals(True)
         self.combo_res.clear()
         divisors = [1, 2, 3, 4, 6, 8, 12, 16]
@@ -761,7 +1002,6 @@ class SingleCamAnalysisApp(QMainWindow):
                 self.stream_thread.set_excl(
                     self.excl_x, self.excl_y, self.excl_w, self.excl_h, True)
             self.stream_thread.set_fps(self.spin_fps.value())
-            # 傳入輸出縮放尺寸
             out_w = getattr(self, '_output_w', None)
             out_h = getattr(self, '_output_h', None)
             self.stream_thread.set_output_size(out_w, out_h)
@@ -781,7 +1021,6 @@ class SingleCamAnalysisApp(QMainWindow):
         if self.combo_cams.count() > 0 and "未找到" not in self.combo_cams.currentText():
             self.combo_cams.setCurrentIndex(0)
             self.open_camera()
-            # open_camera 成功後才啟動串流，且確認尚未串流中
             if self.cam is not None and self.cam.isOpened() and not self.is_streaming:
                 self.toggle_stream()
 
@@ -801,7 +1040,6 @@ class SingleCamAnalysisApp(QMainWindow):
         if was_streaming:
             self.toggle_stream()
 
-        # 通知 thread 要縮放到的尺寸（None = 不縮放，用原生）
         if target_w == native_w and target_h == native_h:
             self._output_w = None
             self._output_h = None
@@ -846,22 +1084,18 @@ class SingleCamAnalysisApp(QMainWindow):
     def _start_recording(self):
         prefix = self.edit_filename.text().strip() or "measurement"
         result_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
-        
+
         ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
         basename = f"{prefix}_{ts}"
-        
-        # ── 建立此次記錄的專屬資料夾 (Session Folder) ──
+
         self._session_dir = os.path.join(result_root, basename)
         os.makedirs(self._session_dir, exist_ok=True)
-        
-        # CSV 與 TXT 的完整路徑
-        csv_filename = os.path.join(self._session_dir, f"{basename}.csv")
+
+        csv_filename      = os.path.join(self._session_dir, f"{basename}.csv")
         self._summary_path = os.path.join(self._session_dir, f"{basename}_summary.txt")
 
-        # ── 截圖設定 ──────────────────────
         if self.chk_screenshot.isChecked():
             self._screenshot_dir = self._session_dir
-            # UI 提示：顯示相對於 result 的路徑
             self.lbl_shot_dir.setText(f"儲存位置: result/{basename}/")
         else:
             self._screenshot_dir = ""
@@ -870,31 +1104,28 @@ class SingleCamAnalysisApp(QMainWindow):
         try:
             self._csv_file   = open(csv_filename, "w", newline="", encoding="utf-8-sig")
             self._csv_writer = csv.writer(self._csv_file)
-            # 標題列
             self._csv_writer.writerow([
                 "Timestamp", "R_mean", "G_mean", "B_mean",
                 "H_deg", "S_pct", "L_pct", "Intensity",
                 "Exposure", "WB_K", "Resolution", "Screenshot"
             ])
-            
+
             self._recording    = True
             self._record_count = 0
             self._shot_count   = 0
             self._start_time   = datetime.now()
 
-            # 初始化統計累加值
             self._sums = {
                 "R": 0.0, "G": 0.0, "B": 0.0,
                 "H": 0.0, "S": 0.0, "L": 0.0,
-                "Intensity": 0.0,
-                "Exposure": 0.0,
-                "WB": 0.0
+                "Intensity": 0.0, "Exposure": 0.0, "WB": 0.0
             }
-            # 有些數值可能是 None 或 0，記錄有效次數
             self._valid_counts = {k: 0 for k in self._sums.keys()}
 
             self.btn_record.setText("■ 停止記錄")
-            self.btn_record.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;")
+            self.btn_record.setStyleSheet(
+                "background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;"
+            )
             self.lbl_record_status.setText(f"● 記錄中：{basename}")
             self.lbl_record_status.setStyleSheet("color: #EF5350; font-size: 12px;")
             logging.info(f"開始記錄到 {csv_filename}")
@@ -909,7 +1140,6 @@ class SingleCamAnalysisApp(QMainWindow):
         end_time = datetime.now()
         duration = (end_time - self._start_time).total_seconds()
 
-        # ── 計算平均值並寫入 TXT ──
         try:
             with open(self._summary_path, "w", encoding="utf-8") as f:
                 f.write("==================================================\n")
@@ -922,24 +1152,22 @@ class SingleCamAnalysisApp(QMainWindow):
                 f.write("--------------------------------------------------\n")
                 f.write("  Average Values (從開始到結束之平均值):\n")
                 f.write("--------------------------------------------------\n")
-                
+
                 for k in ["Intensity", "L", "R", "G", "B", "H", "S", "Exposure", "WB"]:
                     count = self._valid_counts.get(k, 0)
                     if count > 0:
-                        avg = self._sums[k] / count
+                        avg  = self._sums[k] / count
                         unit = ""
-                        if k == "L" or k == "S": unit = "%"
-                        elif k == "H":           unit = "°"
-                        elif k == "WB":          unit = "K"
-                        
+                        if k in ("L", "S"): unit = "%"
+                        elif k == "H":      unit = "°"
+                        elif k == "WB":     unit = "K"
                         label = k
                         if k == "Intensity": label = "Intensity (光強)"
                         elif k == "L":       label = "Luminance (亮度)"
-                        
                         f.write(f"{label:<18}: {avg:>10.3f} {unit}\n")
                     else:
                         f.write(f"{k:<18}: {'N/A':>10}\n")
-                
+
                 f.write("==================================================\n")
             logging.info(f"摘要已儲存至 {self._summary_path}")
         except Exception as e:
@@ -951,7 +1179,9 @@ class SingleCamAnalysisApp(QMainWindow):
             self._csv_writer = None
 
         self.btn_record.setText("▶ 開始記錄")
-        self.btn_record.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;")
+        self.btn_record.setStyleSheet(
+            "background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;"
+        )
         self.lbl_record_status.setText("● 已停止記錄")
         self.lbl_record_status.setStyleSheet("color: #777; font-size: 13px;")
         self.lbl_shot_dir.setText("儲存位置: —")
@@ -963,7 +1193,6 @@ class SingleCamAnalysisApp(QMainWindow):
 
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
-        # ── 累加數值用於平均計算 ──
         for k in self._sums.keys():
             val = stats.get(k)
             if val is not None:
@@ -973,7 +1202,6 @@ class SingleCamAnalysisApp(QMainWindow):
                 except (ValueError, TypeError):
                     pass
 
-        # ── 截圖 ──────────────────────────────────────────────
         shot_filename = ""
         interval = self.spin_shot_interval.value()
         if (self.chk_screenshot.isChecked()
@@ -1006,14 +1234,13 @@ class SingleCamAnalysisApp(QMainWindow):
 
     # ───────────────── 顏色語意分析 ─────────────────────────────
 
-    def analyze_color(self, stats: dict) -> tuple[str, str, str]:
+    def analyze_color(self, stats: dict):
         r, g, b = stats['R'], stats['G'], stats['B']
         h, s, l = stats['H'], stats['S'], stats['L']
 
         hex_color = "#{:02X}{:02X}{:02X}".format(int(r), int(g), int(b))
 
-        # ── 色調名稱 (Hue) ──
-        if h < 30 or h >= 330: 
+        if h < 30 or h >= 330:
             hue_zh, hue_en = "紅", "Red"
         elif h < 90:
             hue_zh, hue_en = "黃", "Yellow"
@@ -1026,7 +1253,6 @@ class SingleCamAnalysisApp(QMainWindow):
         else:
             hue_zh, hue_en = "紫", "Purple"
 
-        # ── 飽和度描述 (Saturation) ──
         if s < 8:
             sat_zh, sat_en = "無彩", "Gray"
         elif s < 25:
@@ -1036,7 +1262,6 @@ class SingleCamAnalysisApp(QMainWindow):
         else:
             sat_zh, sat_en = "鮮豔", "Vivid"
 
-        # ── 亮度描述 (Luminance) ──
         if l < 20:
             light_zh, light_en = "極暗", "Very Dark"
         elif l < 40:
@@ -1048,7 +1273,6 @@ class SingleCamAnalysisApp(QMainWindow):
         else:
             light_zh, light_en = "極亮", "Very Bright"
 
-        # 組合描述
         if s >= 8:
             desc_zh = f"{hue_zh} / {sat_zh} / {light_zh}"
             desc_en = f"{hue_en} / {sat_en} / {light_en}"
@@ -1065,14 +1289,12 @@ class SingleCamAnalysisApp(QMainWindow):
     # ───────────────── UI 更新 ───────────────────────────────────
 
     def update_ui(self, bgr_img: np.ndarray, stats: dict):
-        # ── 在影像上繪製數據標籤 (Real-time Overlay) ──
         h_img, w_img = bgr_img.shape[:2]
         overlay = bgr_img.copy()
-        
+
         hex_color, desc_zh, desc_en = self.analyze_color(stats)
         ts_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        
-        # 圖片上使用英文描述，避免中文變問號
+
         text_lines = [
             f"TIME: {ts_str}",
             f"INTENSITY: {stats['Intensity']:.1f}",
@@ -1080,24 +1302,22 @@ class SingleCamAnalysisApp(QMainWindow):
             f"HSL: ({stats['H']:.0f}, {stats['S']:.1f}%, {stats['L']:.1f}%)",
             f"DESC: {desc_en}"
         ]
-        
+
         font_scale = max(0.5, w_img / 1600.0)
         thick      = 1 if w_img < 800 else 2
         line_h     = int(30 * (w_img / 1280.0 + 0.6))
         rect_w     = int(350 * (w_img / 1280.0 + 0.6))
         rect_h     = len(text_lines) * line_h + 15
-        
+
         cv2.rectangle(overlay, (0, 0), (rect_w, rect_h), (0, 0, 0), -1)
         cv2.addWeighted(overlay, 0.45, bgr_img, 0.55, 0, bgr_img)
-        
+
         for i, line in enumerate(text_lines):
-            cv2.putText(bgr_img, line, (15, 30 + i * line_h), 
+            cv2.putText(bgr_img, line, (15, 30 + i * line_h),
                         cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thick, cv2.LINE_AA)
 
-        # 保存包含標籤的最新幀
         self._latest_frame = bgr_img.copy()
 
-        # ── 主色塊 (UI 面板，支援中文) ──
         text_color = "#000000" if stats['L'] > 55 else "#FFFFFF"
         self.lbl_main.setText(f"{hex_color}   {desc_zh}")
         self.lbl_main.setStyleSheet(f"""
@@ -1107,21 +1327,17 @@ class SingleCamAnalysisApp(QMainWindow):
             color: {text_color};
         """)
 
-        # ── RGB / HSL 數值 ───────────────────────────────────────
         self.lbl_r.setText(f"R: {int(stats['R'])}")
         self.lbl_g.setText(f"G: {int(stats['G'])}")
         self.lbl_b.setText(f"B: {int(stats['B'])}")
         self.lbl_h.setText(f"H: {stats['H']:.0f}°")
         self.lbl_s.setText(f"S: {stats['S']:.1f}%")
 
-        # ── 亮度條 ───────────────────────────────────────────────
         bar = self.make_bar(stats['L'])
         self.lbl_l.setText(f"亮度: {bar} {stats['L']:.1f}%")
 
-        # ── 光強 ─────────────────────────────────────────────────
         self.lbl_intensity.setText(f"光強: {stats['Intensity']:.1f}")
 
-        # ── 曝光語意 ─────────────────────────────────────────────
         exp = stats['Exposure']
         if exp:
             if exp <= -12:  exp_desc = "過暗 ⚠"
@@ -1132,7 +1348,6 @@ class SingleCamAnalysisApp(QMainWindow):
         else:
             self.lbl_exposure.setText("曝光: --")
 
-        # ── 白平衡語意 ───────────────────────────────────────────
         wb = stats['WB']
         if wb:
             if   wb < 3200: wb_desc = "極冷"
@@ -1154,7 +1369,9 @@ class SingleCamAnalysisApp(QMainWindow):
 
         self._write_record(stats)
 
-        # CLI 監控輸出
+        # ── 推送到即時折線圖 ──────────────────────────────────
+        self.chart_page.push_stats(stats)
+
         if self._cli is not None:
             self._cli.push(stats)
 
