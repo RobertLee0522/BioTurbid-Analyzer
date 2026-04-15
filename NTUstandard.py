@@ -1,6 +1,6 @@
 """
 ntu_standard.py — NTU 濁度標準比對模組
-用途：將主程式量測到的光學指標與標準曲線比對，輸出 PASS/FAIL 及偏差報告
+用途：將主程式量測到的光學指標與標準曲線比對，輸出 達標/未達標 及偏差報告
 """
 
 from typing import Dict, List, Optional, Tuple
@@ -97,7 +97,7 @@ class NTUCheckResult:
         self.passed        = passed
 
     def __repr__(self) -> str:
-        status = "✅ PASS" if self.passed else "❌ FAIL"
+        status = "✅ OK" if self.passed else "❌ NG"
         return (
             f"{status}  {self.metric:<12}"
             f"measured={self.measured:>8.3f}  "
@@ -128,7 +128,7 @@ class NTUReport:
         for r in self.results:
             print(" ", r)
         print(sep)
-        verdict = "✅ 整體 PASS" if self.overall_pass else "❌ 整體 FAIL"
+        verdict = "✅ 整體 OK" if self.overall_pass else "❌ 整體 NG"
         print(f"  {verdict}")
         print(sep)
 

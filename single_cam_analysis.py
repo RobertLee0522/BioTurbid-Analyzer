@@ -670,7 +670,8 @@ class NTUCurvePage(QWidget):
                 "val":    val_lbl,
             }
 
-        root.addWidget(cards_container, 0)
+        root.addWidget(cards_container, 0) # 必須加入 layout 避免被 GC 回收
+        cards_container.setVisible(False)  # 隱藏卡片
 
         # ── 整體結果列 ───────────────────────────────────────────
         overall_bar = QHBoxLayout()
@@ -823,6 +824,15 @@ class NTUCurvePage(QWidget):
             plot_x   = est_ntu
             ntu_lbl  = f"NTU ≈ {est_ntu:.1f}"
 
+        if plot_x <= 20:
+            severity = "無感染"
+        elif plot_x <= 100:
+            severity = "輕度"
+        else:
+            severity = "重度"
+            
+        ntu_lbl += f" 【{severity}】"
+
         margin   = abs(ref_std) * tol / 100
         in_band  = (ref_std - margin) <= meas <= (ref_std + margin)
         diff_pct = (meas - ref_std) / max(abs(ref_std), 1e-6) * 100
@@ -831,12 +841,17 @@ class NTUCurvePage(QWidget):
         elif diff_pct > 0:      arrow = "↑ 偏高"
         else:                   arrow = "↓ 偏低"
 
-        dot_c   = "#00DC00" if in_band else "#E24B4A"
+        # 依感染程度決定顏色 (綠/黃/紅)
+        if plot_x <= 20:
+            dot_c = "#00DC00" # 綠
+        elif plot_x <= 100:
+            dot_c = "#FFFF00" # 黃
+        else:
+            dot_c = "#FF4040" # 紅
+
         ann_txt = (
             f"量測值: {meas:.2f}\n"
-            f"{ntu_lbl}\n"
-            f"標準值: {ref_std:.2f}  ({diff_pct:+.1f}%)\n"
-            f"{arrow}"
+            f"{ntu_lbl}"
         )
 
         self._dot.set_data([plot_x], [meas])
@@ -853,59 +868,19 @@ class NTUCurvePage(QWidget):
         self._ann.get_bbox_patch().set_edgecolor(dot_c)
         self.canvas.draw_idle()
 
+        icon = "🟢" if plot_x <= 20 else ("🟡" if plot_x <= 100 else "🔴")
         self.lbl_overall.setText(
-            f"{'✅' if in_band else '⚠️'}  {ntu_lbl}  ｜  {meas:.2f}  ｜  {arrow}"
+            f"{icon}  {ntu_lbl}  ｜  量測值: {meas:.2f}"
         )
         self.lbl_overall.setStyleSheet(
-            f"font-size:14px; font-weight:bold; color:{dot_c};"
-            f" padding:6px; border:1.5px solid {dot_c}; border-radius:6px;"
+            f"font-size:15px; font-weight:bold; color:{dot_c};"
+            f" padding:8px; border:2px solid {dot_c}; border-radius:6px;"
         )
 
     # ── 更新 PASS/FAIL 卡片 ──────────────────────────────────────
 
     def _update_cards(self):
-        if not self._current_stats or not hasattr(self, '_x_fine'):
-            return
-
-        db  = NTUstandard.STANDARD_DB
-        tol = self._tol_pct
-
-        # 決定比對用的 NTU：若已選定則用選定值，否則插值找最近校準點
-        if self._current_ntu is not None:
-            ref_ntu = self._current_ntu
-        else:
-            m_key    = self.STAT_KEY[self._current_metric]
-            meas_ref = float(self._current_stats.get(m_key, 0.0))
-            best_idx = int(np.argmin(np.abs(self._y_fine - meas_ref)))
-            est_ntu  = float(self._x_fine[best_idx])
-            ref_ntu  = int(self._ntu_arr[int(np.argmin(np.abs(self._ntu_arr - est_ntu)))])
-
-        all_pass = True
-        for m in self.METRICS:
-            stat_key = self.STAT_KEY[m]
-            meas     = self._current_stats.get(stat_key)
-            widgets  = self._result_cards[m]
-            if meas is None:
-                continue
-            std_v  = db[ref_ntu][m]
-            margin = abs(std_v) * tol / 100
-            passed = (std_v - margin) <= meas <= (std_v + margin)
-            dev    = (meas - std_v) / std_v * 100 if std_v != 0 else 0.0
-            if not passed:
-                all_pass = False
-            bc = "#00DC00" if passed else "#E24B4A"
-            widgets["frame"].setStyleSheet(
-                f"QFrame {{ background:#1C1C1C; border:1.5px solid {bc};"
-                f" border-top:3px solid {bc}; border-radius:6px; }}"
-            )
-            widgets["status"].setText("PASS" if passed else "FAIL")
-            widgets["status"].setStyleSheet(
-                f"color:{bc}; font-size:14px; font-weight:bold; border:none;"
-            )
-            widgets["dev"].setText(f"{dev:+.1f}%")
-            widgets["dev"].setStyleSheet(f"color:{bc}; font-size:10px; border:none;")
-            widgets["val"].setText(f"{meas:.2f} / {std_v:.2f}")
-            widgets["val"].setStyleSheet("color:#888; font-size:10px; border:none;")
+        pass # UI 已隱藏卡片，不再需要更新以避免資源浪費與潛在錯誤
 
 
 # ─────────────────────  MainApp  ──────────────────────────────
@@ -1037,6 +1012,10 @@ class SingleCamAnalysisApp(QMainWindow):
         self.tab_widget.addTab(self.chart_page,     "📈  即時折線圖")
         self.tab_widget.addTab(self.ntu_curve_page, "📊  NTU 曲線比對")
 
+    def open_hw_settings(self):
+        """呼叫相機的原生驅動程式控制面板"""
+        if self.cam and self.cam.isOpened():
+            self.cam.set(cv2.CAP_PROP_SETTINGS, 1)
 
 
 
@@ -1058,6 +1037,12 @@ class SingleCamAnalysisApp(QMainWindow):
         self.btn_scan.clicked.connect(self.scan_cameras)
         row.addWidget(self.combo_cams, 1)
         row.addWidget(self.btn_scan)
+
+        # 新增：硬體設定按鈕
+        self.btn_hw_settings = QPushButton("⚙️ 硬體設定")
+        self.btn_hw_settings.setEnabled(False)
+        self.btn_hw_settings.clicked.connect(self.open_hw_settings)
+        row.addWidget(self.btn_hw_settings)
 
         res_row = QHBoxLayout()
         res_row.addWidget(QLabel("解析度:"))
@@ -1396,6 +1381,21 @@ class SingleCamAnalysisApp(QMainWindow):
         if not self.cam.isOpened():
             QMessageBox.warning(self, "錯誤", "無法打開相機"); return
 
+        # --- 新增：跨平台強制關閉自動模式 ---
+        # 關閉自動白平衡
+        self.cam.set(cv2.CAP_PROP_AUTO_WB, 0)
+        
+        # 針對 Windows 與 Linux 採取不同的自動曝光關閉參數
+        if sys.platform == 'win32':
+            self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25) # DirectShow 手動模式
+        else:
+            self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)  # V4L2 手動模式
+            
+        # 嘗試關閉自動對焦與自動增益 (Gain)
+        # 很多時候畫面閃爍是因為 Gain 在自動調整，而非 Exposure
+        self.cam.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+        self.cam.set(cv2.CAP_PROP_GAIN, 0) # 如果硬體支援，將增益設為最低或固定值
+
         cw = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
         ch = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self._native_w = cw
@@ -1504,7 +1504,12 @@ class SingleCamAnalysisApp(QMainWindow):
 
     def set_exposure(self):
         if self.cam:
-            self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+            # 確保寫入數值前，自動模式是關閉的
+            if sys.platform == 'win32':
+                self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+            else:
+                self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
+            
             self.cam.set(cv2.CAP_PROP_EXPOSURE, float(self.spin_exposure.value()))
 
     def set_white_balance(self):
@@ -1754,27 +1759,22 @@ class SingleCamAnalysisApp(QMainWindow):
         if ntu_val_str.isdigit():
             ntu_val = int(ntu_val_str)
             try:
-                report = NTUstandard.check_ntu(
-                    ntu=ntu_val,
-                    intensity=stats['Intensity'],
-                    luminance=stats['L'],
-                    r=stats['R'],
-                    g=stats['G'],
-                    b=stats['B'],
-                    h=stats['H'],
-                    s=stats['S']
-                )
-                if report.overall_pass:
-                    ntu_status_text = f"✅ NTU {ntu_val} 達標"
-                    ntu_color = "#00DC00"
-                    text_lines.append(f"NTU {ntu_val}: PASS")
+                # 感染程度判斷
+                if ntu_val <= 20:
+                    severity = "無感染"
+                    sev_color = "#00DC00" # 綠
+                elif ntu_val <= 100:
+                    severity = "輕度"
+                    sev_color = "#FFFF00" # 黃
                 else:
-                    failed_metrics = [r.metric for r in report.results if not r.passed]
-                    ntu_status_text = f"❌ NTU {ntu_val} 未達標 ({','.join(failed_metrics)})"
-                    ntu_color = "#FF4040"
-                    text_lines.append(f"NTU {ntu_val}: FAIL")
+                    severity = "重度"
+                    sev_color = "#FF4040" # 紅
+                
+                ntu_status_text = f"【{severity}】"
+                ntu_color = sev_color
+                text_lines.append(f"STATUS: {severity}")
             except Exception:
-                ntu_status_text = "NTU 錯誤"
+                ntu_status_text = "分析錯誤"
                 ntu_color = "#FF4040"
                 
             self.lbl_ntu_status.setText(ntu_status_text)
