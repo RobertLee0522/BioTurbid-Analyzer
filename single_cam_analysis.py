@@ -326,15 +326,12 @@ class ChartPage(QWidget):
         "S (%)":     {"color": "#378ADD", "ls": ":",  "stat_key": "S"},
         "L (%)":     {"color": "#D85A30", "ls": "-.", "stat_key": "L"},
     }
-    MAX_BUFFER = 2000  # 增加緩衝區
+    MAX_BUFFER = 2000 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._buf_size = 300   # 預設顯示更多點
+        self._buf_size = 300
         self._paused   = False
-
-        self._data = {k: collections.deque(maxlen=self.MAX_BUFFER)
-                      for k in self.SERIES}
-
+        self._data = {k: collections.deque(maxlen=self.MAX_BUFFER) for k in self.SERIES}
         self._setup_ui()
         self._init_chart()
 
@@ -352,9 +349,7 @@ class ChartPage(QWidget):
         self.spin_buf.setSingleStep(20)
         self.spin_buf.setSuffix(" 幀")
         self.spin_buf.setFixedWidth(100)
-        self.spin_buf.setStyleSheet(
-            "QSpinBox { background:#1E1E1E; color:#E0E0E0; border:1px solid #444; padding:3px; }"
-        )
+        self.spin_buf.setStyleSheet("QSpinBox { background:#1E1E1E; color:#E0E0E0; border:1px solid #444; padding:3px; }")
         self.spin_buf.valueChanged.connect(lambda v: setattr(self, '_buf_size', v))
         ctrl.addWidget(self.spin_buf)
         ctrl.addStretch()
@@ -396,9 +391,7 @@ class ChartPage(QWidget):
             name_lbl = QLabel(name)
             name_lbl.setStyleSheet("color:#888; font-size:11px; border:none;")
             val_lbl = QLabel("--")
-            val_lbl.setStyleSheet(
-                f"color:{color}; font-size:22px; font-weight:bold; border:none;"
-            )
+            val_lbl.setStyleSheet(f"color:{color}; font-size:22px; font-weight:bold; border:none;")
             cly.addWidget(name_lbl)
             cly.addWidget(val_lbl)
             self._val_labels[name] = val_lbl
@@ -415,7 +408,6 @@ class ChartPage(QWidget):
         self.figure.clear()
         self.ax = self.figure.add_subplot(111)
         ax = self.ax
-
         ax.set_facecolor("#1A1A1A")
         ax.tick_params(colors="#777", labelsize=9)
         for spine in ax.spines.values():
@@ -429,65 +421,42 @@ class ChartPage(QWidget):
         dummy = [0]
         for name, cfg in self.SERIES.items():
             line, = ax.plot(
-                dummy, dummy,
-                lw=1.5,
-                color=cfg["color"],
-                linestyle=cfg["ls"],
-                marker='o',
-                markersize=4,
-                label=name,
-                alpha=0.8
+                dummy, dummy, lw=1.5, color=cfg["color"], linestyle=cfg["ls"],
+                marker='o', markersize=4, label=name, alpha=0.8
             )
             self._lines[name] = line
 
-        legend = ax.legend(
-            loc="upper left",
-            facecolor="#1C1C1C",
-            edgecolor="#3A3A3A",
-            labelcolor="white",
-            fontsize=9,
-            framealpha=0.85
-        )
+        ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A", labelcolor="white", fontsize=9, framealpha=0.85)
         self.canvas.draw()
 
     def _toggle_pause(self):
         self._paused = not self._paused
         if self._paused:
             self.btn_pause.setText("▶  繼續")
-            self.btn_pause.setStyleSheet(
-                "QPushButton { background:#1B3A1B; color:#66BB6A; border:1px solid #2E7D32;"
-                " border-radius:4px; padding:5px 14px; }"
-            )
+            self.btn_pause.setStyleSheet("QPushButton { background:#1B3A1B; color:#66BB6A; border:1px solid #2E7D32; border-radius:4px; padding:5px 14px; }")
         else:
             self.btn_pause.setText("⏸  暫停")
-            self.btn_pause.setStyleSheet(
-                "QPushButton { background:#1E1E1E; color:#E0E0E0; border:1px solid #444;"
-                " border-radius:4px; padding:5px 14px; }"
-                "QPushButton:hover { background:#2A2A2A; }"
-            )
+            self.btn_pause.setStyleSheet("QPushButton { background:#1E1E1E; color:#E0E0E0; border:1px solid #444; border-radius:4px; padding:5px 14px; }QPushButton:hover { background:#2A2A2A; }")
 
     def _clear_data(self):
-        for dq in self._data.values():
-            dq.clear()
-        for lbl in self._val_labels.values():
-            lbl.setText("--")
+        for dq in self._data.values(): dq.clear()
+        for lbl in self._val_labels.values(): lbl.setText("--")
         self._redraw()
 
     def push_stats(self, stats: dict):
-        if self._paused:
-            return
+        if self._paused: return
         for name, cfg in self.SERIES.items():
             val = stats.get(cfg["stat_key"], 0.0)
             self._data[name].append(float(val) if val is not None else 0.0)
         self._redraw()
 
     def _redraw(self):
-        n   = self._buf_size
-        ax  = self.ax
+        n = self._buf_size
+        ax = self.ax
         y_all = []
 
         for name, line in self._lines.items():
-            buf    = list(self._data[name])
+            buf = list(self._data[name])
             recent = buf[-n:] if len(buf) > n else buf
             if not recent:
                 line.set_data([], [])
@@ -496,20 +465,16 @@ class ChartPage(QWidget):
             line.set_data(xs, recent)
             y_all.extend(recent)
 
-            v   = recent[-1]
+            v = recent[-1]
             key = self.SERIES[name]["stat_key"]
-            if key == "H":
-                txt = f"{v:.1f}°"
-            elif key in ("S", "L"):
-                txt = f"{v:.1f}%"
-            else:
-                txt = f"{v:.1f}"
+            if key == "H": txt = f"{v:.1f}°"
+            elif key in ("S", "L"): txt = f"{v:.1f}%"
+            else: txt = f"{v:.1f}"
             self._val_labels[name].setText(txt)
 
         if y_all:
-            ymin = min(y_all)
-            ymax = max(y_all)
-            pad  = max((ymax - ymin) * 0.12, 2.0)
+            ymin, ymax = min(y_all), max(y_all)
+            pad = max((ymax - ymin) * 0.12, 2.0)
             ax.set_ylim(ymin - pad, ymax + pad)
 
         total = max(len(list(self._data["Intensity"])), 1)
@@ -526,20 +491,14 @@ class NTUCurvePage(QWidget):
     NTU_VALS = [0, 20, 50, 100, 200]
 
     STAT_KEY = {
-        "Intensity": "Intensity",
-        "Luminance": "L",
-        "R": "R", "G": "G", "B": "B",
-        "H": "H", "S": "S",
+        "Intensity": "Intensity", "Luminance": "L",
+        "R": "R", "G": "G", "B": "B", "H": "H", "S": "S",
     }
 
     METRIC_COLORS = {
-        "Intensity": "#EF9F27",
-        "Luminance": "#D85A30",
-        "R":         "#E24B4A",
-        "G":         "#1D9E75",
-        "B":         "#378ADD",
-        "H":         "#A855F7",
-        "S":         "#EC4899",
+        "Intensity": "#EF9F27", "Luminance": "#D85A30",
+        "R": "#E24B4A", "G": "#1D9E75", "B": "#378ADD",
+        "H": "#A855F7", "S": "#EC4899",
     }
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -568,10 +527,8 @@ class NTUCurvePage(QWidget):
             btn.setFixedHeight(30)
             color = self.METRIC_COLORS[m]
             btn.setStyleSheet(
-                f"QPushButton {{ background:#1E1E1E; color:#AAA; border:1px solid #444;"
-                f" border-radius:4px; padding:0 10px; font-size:13px; }}"
-                f"QPushButton:checked {{ background:{color}22; color:{color};"
-                f" border:1.5px solid {color}; font-weight:bold; }}"
+                f"QPushButton {{ background:#1E1E1E; color:#AAA; border:1px solid #444; border-radius:4px; padding:0 10px; font-size:13px; }}"
+                f"QPushButton:checked {{ background:{color}22; color:{color}; border:1.5px solid {color}; font-weight:bold; }}"
                 f"QPushButton:hover {{ background:#2A2A2A; }}"
             )
             btn.clicked.connect(lambda _, mm=m: self._on_metric_click(mm))
@@ -584,9 +541,7 @@ class NTUCurvePage(QWidget):
         self.spin_tol.setRange(1, 50)
         self.spin_tol.setValue(10)
         self.spin_tol.setFixedWidth(70)
-        self.spin_tol.setStyleSheet(
-            "QSpinBox { background:#1E1E1E; color:#E0E0E0; border:1px solid #444; padding:3px; }"
-        )
+        self.spin_tol.setStyleSheet("QSpinBox { background:#1E1E1E; color:#E0E0E0; border:1px solid #444; padding:3px; }")
         self.spin_tol.valueChanged.connect(self._on_tol_changed)
         top_bar.addWidget(self.spin_tol)
         root.addLayout(top_bar)
@@ -600,10 +555,7 @@ class NTUCurvePage(QWidget):
         overall_bar = QHBoxLayout()
         self.lbl_overall = QLabel("等待比對中…")
         self.lbl_overall.setAlignment(Qt.AlignCenter)
-        self.lbl_overall.setStyleSheet(
-            "font-size:15px; font-weight:bold; color:#666;"
-            " padding:6px; border:1px solid #333; border-radius:6px;"
-        )
+        self.lbl_overall.setStyleSheet("font-size:15px; font-weight:bold; color:#666; padding:6px; border:1px solid #333; border-radius:6px;")
         overall_bar.addWidget(self.lbl_overall)
         root.addLayout(overall_bar)
 
@@ -646,7 +598,6 @@ class NTUCurvePage(QWidget):
 
         self._x_fine  = x_fine
         self._y_fine  = y_fine
-        self._ntu_arr = np.array(ntu_x, dtype=float)
 
         self.figure.clear()
         ax = self.figure.add_subplot(111)
@@ -666,55 +617,37 @@ class NTUCurvePage(QWidget):
         ax.plot(x_fine, y_lo, color=color, alpha=0.35, linewidth=1, linestyle="--")
 
         ax.plot(x_fine, y_fine, color=color, linewidth=2.2, label=f"{m} 標準曲線")
-        ax.scatter(ntu_x, std_vals, color=color, s=55, zorder=5,
-                   edgecolors="white", linewidths=1.0)
+        ax.scatter(ntu_x, std_vals, color=color, s=55, zorder=5, edgecolors="white", linewidths=1.0)
         for nx, ny in zip(ntu_x, std_vals):
             ax.axvline(nx, color="#333", lw=0.8, ls=":")
-            ax.annotate(f"{int(nx)}", xy=(nx, ny),
-                        xytext=(0, 9), textcoords="offset points",
-                        ha="center", fontsize=8, color="#888")
+            ax.annotate(f"{int(nx)}", xy=(nx, ny), xytext=(0, 9), textcoords="offset points", ha="center", fontsize=8, color="#888")
 
-        self._dot, = ax.plot([], [], 'o', color="#FFFFFF", ms=11, zorder=8,
-                              markeredgecolor=color, markeredgewidth=2.5,
-                              label="量測值")
-        self._vline = ax.axvline(x=-9999, color="#FFFFFF", lw=1.0,
-                                  ls="--", alpha=0.4, zorder=7)
-        self._hline = ax.axhline(y=-9999, color="#FFFFFF", lw=1.0,
-                                  ls="--", alpha=0.4, zorder=7)
-        self._ann   = ax.text(-9999, -9999, "", color="#FFF", fontsize=9,
-                               ha="left", va="bottom",
-                               bbox=dict(boxstyle="round,pad=0.3",
-                                         facecolor="#1E1E1E", edgecolor=color,
-                                         alpha=0.88),
-                               zorder=9)
+        self._dot, = ax.plot([], [], 'o', color="#FFFFFF", ms=11, zorder=8, markeredgecolor=color, markeredgewidth=2.5, label="量測值")
+        self._vline = ax.axvline(x=-9999, color="#FFFFFF", lw=1.0, ls="--", alpha=0.4, zorder=7)
+        self._hline = ax.axhline(y=-9999, color="#FFFFFF", lw=1.0, ls="--", alpha=0.4, zorder=7)
+        self._ann   = ax.text(-9999, -9999, "", color="#FFF", fontsize=9, ha="left", va="bottom", bbox=dict(boxstyle="round,pad=0.3", facecolor="#1E1E1E", edgecolor=color, alpha=0.88), zorder=9)
 
         pad_x   = ntu_x[-1] * 0.08
         y_range = max(y_up) - min(y_lo)
         ax.set_xlim(-pad_x, ntu_x[-1] + pad_x)
         ax.set_ylim(min(y_lo) - y_range * 0.12, max(y_up) + y_range * 0.12)
 
-        ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A",
-                  labelcolor="white", fontsize=9, framealpha=0.85)
+        ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A", labelcolor="white", fontsize=9, framealpha=0.85)
         self.canvas.draw()
 
         if self._current_stats:
             self._update_dot()
 
     def _update_dot(self):
-        if not self._current_stats or not hasattr(self, '_x_fine'):
-            return
+        if not self._current_stats or not hasattr(self, '_x_fine'): return
         m        = self._current_metric
         stat_key = self.STAT_KEY[m]
         meas     = self._current_stats.get(stat_key)
-        if meas is None:
-            return
+        if meas is None: return
         meas     = float(meas)
-        x_fine   = self._x_fine
-        y_fine   = self._y_fine
 
-        best_idx = int(np.argmin(np.abs(y_fine - meas)))
-        est_ntu  = float(x_fine[best_idx])
-        est_std  = float(y_fine[best_idx])
+        best_idx = int(np.argmin(np.abs(self._y_fine - meas)))
+        est_ntu  = float(self._x_fine[best_idx])
 
         if self._current_ntu is not None:
             plot_x   = float(self._current_ntu)
@@ -728,35 +661,23 @@ class NTUCurvePage(QWidget):
         else: severity = "重度"
             
         ntu_lbl += f" 【{severity}】"
-
-        if plot_x <= 20: dot_c = "#00DC00"
-        elif plot_x <= 100: dot_c = "#FFFF00"
-        else: dot_c = "#FF4040"
-
-        ann_txt = f"量測值: {meas:.2f}\n{ntu_lbl}"
+        dot_c = "#00DC00" if plot_x <= 20 else ("#FFFF00" if plot_x <= 100 else "#FF4040")
 
         self._dot.set_data([plot_x], [meas])
         self._dot.set_markeredgecolor(dot_c)
         self._vline.set_xdata([plot_x])
         self._hline.set_ydata([meas])
+        
         xlim = self.ax.get_xlim()
         ylim = self.ax.get_ylim()
-        self._ann.set_position((
-            plot_x + (xlim[1] - xlim[0]) * 0.02,
-            meas   + (ylim[1] - ylim[0]) * 0.03
-        ))
-        self._ann.set_text(ann_txt)
+        self._ann.set_position((plot_x + (xlim[1] - xlim[0]) * 0.02, meas + (ylim[1] - ylim[0]) * 0.03))
+        self._ann.set_text(f"量測值: {meas:.2f}\n{ntu_lbl}")
         self._ann.get_bbox_patch().set_edgecolor(dot_c)
         self.canvas.draw_idle()
 
         icon = "🟢" if plot_x <= 20 else ("🟡" if plot_x <= 100 else "🔴")
-        self.lbl_overall.setText(
-            f"{icon}  {ntu_lbl}  ｜  量測值: {meas:.2f}"
-        )
-        self.lbl_overall.setStyleSheet(
-            f"font-size:15px; font-weight:bold; color:{dot_c};"
-            f" padding:8px; border:2px solid {dot_c}; border-radius:6px;"
-        )
+        self.lbl_overall.setText(f"{icon}  {ntu_lbl}  ｜  量測值: {meas:.2f}")
+        self.lbl_overall.setStyleSheet(f"font-size:15px; font-weight:bold; color:{dot_c}; padding:8px; border:2px solid {dot_c}; border-radius:6px;")
 
 # ─────────────────────  ComprehensiveAnalysisPage  ─────────────────────────
 
@@ -775,15 +696,9 @@ class ComprehensiveAnalysisPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        # 預設權重設定
         self.weights = {
-            "Intensity": 0.30,
-            "G": 0.20,
-            "B": 0.20,
-            "Luminance": 0.15,
-            "R": 0.05,
-            "H": 0.05,
-            "S": 0.05
+            "Intensity": 0.30, "G": 0.20, "B": 0.20,
+            "Luminance": 0.15, "R": 0.05, "H": 0.05, "S": 0.05
         }
         self._current_stats = {}
         self._setup_ui()
@@ -795,7 +710,6 @@ class ComprehensiveAnalysisPage(QWidget):
         main_layout.setContentsMargins(12, 10, 12, 10)
         main_layout.setSpacing(10)
 
-        # ── 左側：權重控制面板 ──
         left_panel = QFrame()
         left_panel.setFixedWidth(280)
         left_panel.setStyleSheet("QFrame { background: #1C1C1C; border: 1px solid #333; border-radius: 6px; }")
@@ -810,7 +724,6 @@ class ComprehensiveAnalysisPage(QWidget):
         desc_lbl.setStyleSheet("color: #888; font-size: 12px; border: none;")
         desc_lbl.setWordWrap(True)
         left_layout.addWidget(desc_lbl)
-
         left_layout.addSpacing(10)
         
         self.spinboxes = {}
@@ -825,7 +738,6 @@ class ComprehensiveAnalysisPage(QWidget):
             sp.setValue(self.weights[m])
             sp.setStyleSheet("QDoubleSpinBox { background: #2A2A2A; color: #FFF; border: 1px solid #555; padding: 4px; }")
             sp.valueChanged.connect(self._on_weight_changed)
-            
             grid.addWidget(lbl, i, 0)
             grid.addWidget(sp, i, 1)
             self.spinboxes[m] = sp
@@ -837,7 +749,6 @@ class ComprehensiveAnalysisPage(QWidget):
         left_layout.addWidget(self.lbl_sum)
         left_layout.addStretch()
 
-        # ── 右側：綜合圖表與結果 ──
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
@@ -849,21 +760,15 @@ class ComprehensiveAnalysisPage(QWidget):
 
         self.lbl_pred_result = QLabel("等待綜合預測中...")
         self.lbl_pred_result.setAlignment(Qt.AlignCenter)
-        self.lbl_pred_result.setStyleSheet(
-            "font-size: 18px; font-weight: bold; color: #FFF; "
-            "background-color: #222; padding: 12px; border: 1px solid #444; border-radius: 8px;"
-        )
+        self.lbl_pred_result.setStyleSheet("font-size: 18px; font-weight: bold; color: #FFF; background-color: #222; padding: 12px; border: 1px solid #444; border-radius: 8px;")
         right_layout.addWidget(self.lbl_pred_result, 0)
 
         main_layout.addWidget(left_panel)
         main_layout.addWidget(right_panel, 1)
 
     def _on_weight_changed(self):
-        total = 0.0
-        for m in self.METRICS:
-            val = self.spinboxes[m].value()
-            self.weights[m] = val
-            total += val
+        total = sum(sp.value() for sp in self.spinboxes.values())
+        for m, sp in self.spinboxes.items(): self.weights[m] = sp.value()
             
         if total > 0:
             self.lbl_sum.setText(f"目前總權重: {total:.2f}")
@@ -871,63 +776,44 @@ class ComprehensiveAnalysisPage(QWidget):
         else:
             self.lbl_sum.setText("總權重不能為 0！")
             self.lbl_sum.setStyleSheet("color: #FF4040; font-weight: bold; border: none; padding-top: 10px;")
-            
         self._redraw_chart()
 
-    def get_weights(self) -> dict:
-        return self.weights.copy()
-
+    def get_weights(self) -> dict: return self.weights.copy()
     def set_weights(self, new_weights: dict):
         for m, val in new_weights.items():
-            if m in self.spinboxes:
-                self.spinboxes[m].setValue(val)
+            if m in self.spinboxes: self.spinboxes[m].setValue(val)
         self._on_weight_changed()
 
     def _normalize_value(self, m: str, val: float) -> float:
-        """特徵縮放：將實際量測值依據 0 NTU 與 200 NTU 的範圍轉換為 0~100 的相對分數"""
         db = NTUstandard.STANDARD_DB
         v0 = db[0][m]
         v200 = db[200][m]
         diff = v200 - v0
-        # 避免分母為 0，給予微小值
-        if abs(diff) < 1e-4:
-            diff = 1e-4 if diff >= 0 else -1e-4
-            
-        # 計算特徵相對進度 (0~100)
-        norm_score = (val - v0) / diff * 100.0
-        return norm_score
+        if abs(diff) < 1e-4: diff = 1e-4 if diff >= 0 else -1e-4
+        return (val - v0) / diff * 100.0
 
     def _calculate_comprehensive_score(self, source_dict) -> float:
-        """計算給定資料字典(標準庫或即時量測)的綜合加權分數"""
         total_weight = sum(self.weights.values())
-        if total_weight <= 0:
-            return 0.0
+        if total_weight <= 0: return 0.0
             
         score = 0.0
         for m in self.METRICS:
             w = self.weights[m]
             if w == 0: continue
-            
             val = source_dict.get(self.STAT_KEY[m])
             if val is not None:
-                norm_v = self._normalize_value(m, float(val))
-                score += w * norm_v
-                
+                score += w * self._normalize_value(m, float(val))
         return score / total_weight
 
     def _redraw_chart(self):
         db = NTUstandard.STANDARD_DB
         ntu_x = self.NTU_VALS
         
-        # 1. 產生標準曲線的綜合分數
         self.std_scores = []
         for nx in ntu_x:
-            # 建構該 NTU 的虛擬量測 dict
             mock_stats = {self.STAT_KEY[m]: db[nx][m] for m in self.METRICS}
-            score = self._calculate_comprehensive_score(mock_stats)
-            self.std_scores.append(score)
+            self.std_scores.append(self._calculate_comprehensive_score(mock_stats))
 
-        # 2. 插值平滑曲線
         x_fine = np.linspace(ntu_x[0], ntu_x[-1], 400)
         if _HAS_SCIPY:
             from scipy.interpolate import CubicSpline
@@ -939,14 +825,12 @@ class ComprehensiveAnalysisPage(QWidget):
         self._x_fine = x_fine
         self._y_fine = y_fine
 
-        # 3. 繪圖
         self.figure.clear()
         ax = self.figure.add_subplot(111)
         self.ax = ax
         ax.set_facecolor("#1A1A1A")
         ax.tick_params(colors="#666", labelsize=9)
-        for sp in ax.spines.values():
-            sp.set_edgecolor("#2E2E2E")
+        for sp in ax.spines.values(): sp.set_edgecolor("#2E2E2E")
         
         ax.set_xlabel("NTU 濁度", color="#CCC", fontsize=10)
         ax.set_ylabel("綜合預測分數 (0~100 基準)", color="#CCC", fontsize=10)
@@ -959,13 +843,9 @@ class ComprehensiveAnalysisPage(QWidget):
         
         for nx, ny in zip(ntu_x, self.std_scores):
             ax.axvline(nx, color="#333", lw=0.8, ls=":")
-            ax.annotate(f"{int(nx)}", xy=(nx, ny),
-                        xytext=(0, 10), textcoords="offset points",
-                        ha="center", fontsize=9, color="#AAA")
+            ax.annotate(f"{int(nx)}", xy=(nx, ny), xytext=(0, 10), textcoords="offset points", ha="center", fontsize=9, color="#AAA")
 
-        # 即時動態落點 (初始隱藏)
-        self._dot, = ax.plot([], [], 'o', color="#FFFFFF", ms=12, zorder=8,
-                              markeredgecolor="#FF4040", markeredgewidth=2.5)
+        self._dot, = ax.plot([], [], 'o', color="#FFFFFF", ms=12, zorder=8, markeredgecolor="#FF4040", markeredgewidth=2.5)
         self._vline = ax.axvline(x=-9999, color="#FF4040", lw=1.5, ls="--", alpha=0.6, zorder=7)
         self._hline = ax.axhline(y=-9999, color="#FF4040", lw=1.5, ls="--", alpha=0.6, zorder=7)
         
@@ -977,42 +857,27 @@ class ComprehensiveAnalysisPage(QWidget):
         ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A", labelcolor="white")
         self.canvas.draw()
 
-        if self._current_stats:
-            self.update_measurement(self._current_stats)
+        if self._current_stats: self.update_measurement(self._current_stats)
 
     def update_measurement(self, stats: dict):
-        if sum(self.weights.values()) <= 0 or not stats:
-            return
-            
+        if sum(self.weights.values()) <= 0 or not stats: return
         self._current_stats = stats
         live_score = self._calculate_comprehensive_score(stats)
 
-        # 反推估計的 NTU
         best_idx = int(np.argmin(np.abs(self._y_fine - live_score)))
         est_ntu = float(self._x_fine[best_idx])
 
-        # 更新圖表上的點與線
         self._dot.set_data([est_ntu], [live_score])
         self._vline.set_xdata([est_ntu])
         self._hline.set_ydata([live_score])
         self.canvas.draw_idle()
 
-        # 更新結果卡片
-        if est_ntu <= 20:
-            severity = "無感染"
-            c = "#00DC00"
-        elif est_ntu <= 100:
-            severity = "輕度"
-            c = "#FFFF00"
-        else:
-            severity = "重度"
-            c = "#FF4040"
+        if est_ntu <= 20: severity, c = "無感染", "#00DC00"
+        elif est_ntu <= 100: severity, c = "輕度", "#FFFF00"
+        else: severity, c = "重度", "#FF4040"
             
         self.lbl_pred_result.setText(f"當前綜合分數: {live_score:.1f}  ➤  預測總合濁度: {est_ntu:.1f} NTU 【{severity}】")
-        self.lbl_pred_result.setStyleSheet(
-            f"font-size: 18px; font-weight: bold; color: {c}; "
-            f"background-color: #1A1A1A; padding: 12px; border: 2px solid {c}; border-radius: 8px;"
-        )
+        self.lbl_pred_result.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {c}; background-color: #1A1A1A; padding: 12px; border: 2px solid {c}; border-radius: 8px;")
 
 # ─────────────────────  MainApp  ──────────────────────────────
 
@@ -1068,7 +933,6 @@ class SingleCamAnalysisApp(QMainWindow):
         """)
         self.setCentralWidget(self.tab_widget)
 
-        # Tab 1: 主畫面
         main_page   = QWidget()
         main_layout = QHBoxLayout(main_page)
 
@@ -1106,7 +970,6 @@ class SingleCamAnalysisApp(QMainWindow):
         main_layout.addWidget(left_scroll)
         main_layout.addWidget(right_panel, 1)
 
-        # Tab 2, 3, 4
         self.chart_page = ChartPage()
         self.ntu_curve_page = NTUCurvePage()
         self.comp_analysis_page = ComprehensiveAnalysisPage()
@@ -1135,7 +998,6 @@ class SingleCamAnalysisApp(QMainWindow):
         row.addWidget(self.combo_cams, 1)
         row.addWidget(self.btn_scan)
 
-        # 硬體設定按鈕
         self.btn_hw_settings = QPushButton("⚙️ 硬體設定")
         self.btn_hw_settings.setEnabled(False)
         self.btn_hw_settings.clicked.connect(self.open_hw_settings)
@@ -1172,9 +1034,7 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_main.setAlignment(Qt.AlignCenter)
         self.lbl_main.setWordWrap(True)
         self.lbl_main.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.lbl_main.setStyleSheet(
-            "font-size: 13px; font-weight: bold; padding: 2px; border: 1px solid #444; border-radius: 4px;"
-        )
+        self.lbl_main.setStyleSheet("font-size: 13px; font-weight: bold; padding: 2px; border: 1px solid #444; border-radius: 4px;")
         lay.addWidget(self.lbl_main, 0, 0, 1, 2)
 
         def lbl(t): return QLabel(t)
@@ -1196,16 +1056,10 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_ntu_status.setStyleSheet("color: #90CAF9; font-weight: bold;")
 
         widgets = [
-            self.lbl_r,         self.lbl_h,
-            self.lbl_g,         self.lbl_s,
-            self.lbl_b,         self.lbl_l,
-            self.lbl_intensity, None,
-            self.lbl_exposure,  self.lbl_wb,
-            self.lbl_res,       None,
-            self.lbl_roi_mode,  None,
-            self.lbl_ntu_status,None,
-            self.lbl_fps,       None,
-            self.lbl_cpu,       self.lbl_ram,
+            self.lbl_r, self.lbl_h, self.lbl_g, self.lbl_s, self.lbl_b, self.lbl_l,
+            self.lbl_intensity, None, self.lbl_exposure, self.lbl_wb,
+            self.lbl_res, None, self.lbl_roi_mode, None,
+            self.lbl_ntu_status, None, self.lbl_fps, None, self.lbl_cpu, self.lbl_ram,
         ]
         row = 1
         for i in range(0, len(widgets), 2):
@@ -1217,8 +1071,7 @@ class SingleCamAnalysisApp(QMainWindow):
 
         for i in range(lay.count()):
             w = lay.itemAt(i).widget()
-            if isinstance(w, QLabel) and not w.styleSheet():
-                w.setStyleSheet("font-size: 13px; padding: 3px;")
+            if isinstance(w, QLabel) and not w.styleSheet(): w.setStyleSheet("font-size: 13px; padding: 3px;")
 
         return grp
 
@@ -1247,9 +1100,7 @@ class SingleCamAnalysisApp(QMainWindow):
         lay.addLayout(ntu_lay)
         
         self.btn_save_config = QPushButton("💾 參數保留")
-        self.btn_save_config.setStyleSheet(
-            "background-color: #378ADD; color: white; font-weight: bold; padding: 6px;"
-        )
+        self.btn_save_config.setStyleSheet("background-color: #378ADD; color: white; font-weight: bold; padding: 6px;")
         self.btn_save_config.clicked.connect(self.manual_save_config)
         lay.addWidget(self.btn_save_config)
         
@@ -1353,42 +1204,37 @@ class SingleCamAnalysisApp(QMainWindow):
             self.spin_roi_w.setValue(w); self.spin_roi_h.setValue(h)
             self.roi_applied = True
             self.lbl_inc_info.setText(f"X{x} Y{y}  {w}×{h}")
-            if self.stream_thread:
-                self.stream_thread.set_roi(x, y, w, h, True)
+            if self.stream_thread: self.stream_thread.set_roi(x, y, w, h, True)
             self.image_label.clear_include_rect()
         else:
             self.excl_applied = True
             self.excl_x = x; self.excl_y = y
             self.excl_w = w; self.excl_h = h
             self.lbl_exc_info.setText(f"X{x} Y{y}  {w}×{h}")
-            if self.stream_thread:
-                self.stream_thread.set_excl(x, y, w, h, True)
+            if self.stream_thread: self.stream_thread.set_excl(x, y, w, h, True)
         self._update_roi_mode_label()
 
     def reset_roi(self):
         self.roi_applied = False
         self.spin_roi_x.setValue(0); self.spin_roi_y.setValue(0)
         if self.cam:
-            cw = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
-            ch = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            cw, ch = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH)), int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
             self.spin_roi_w.setValue(cw); self.spin_roi_h.setValue(ch)
-        if self.stream_thread:
-            self.stream_thread.set_roi(0, 0, 9999, 9999, False)
+        if self.stream_thread: self.stream_thread.set_roi(0, 0, 9999, 9999, False)
         self.image_label.clear_include_rect()
         self.lbl_inc_info.setText("全圖")
         self._update_roi_mode_label()
 
     def reset_excl(self):
         self.excl_applied = False
-        if self.stream_thread:
-            self.stream_thread.set_excl(0, 0, 0, 0, False)
+        if self.stream_thread: self.stream_thread.set_excl(0, 0, 0, 0, False)
         self.image_label.clear_exclude_rect()
         self.lbl_exc_info.setText("無")
         self._update_roi_mode_label()
 
     def _update_roi_mode_label(self):
         parts = []
-        if self.roi_applied:  parts.append("Include ROI")
+        if self.roi_applied: parts.append("Include ROI")
         if self.excl_applied: parts.append("Exclude ROI")
         self.lbl_roi_mode.setText("分析模式: " + ("、".join(parts) if parts else "全圖"))
 
@@ -1410,8 +1256,7 @@ class SingleCamAnalysisApp(QMainWindow):
                     self.combo_cams.addItem(f"USB Camera [{i}]")
                     found = True
                 cap.release()
-        if not found:
-            self.combo_cams.addItem("未找到相機")
+        if not found: self.combo_cams.addItem("未找到相機")
         self.btn_scan.setText("掃描相機")
         self.btn_scan.setEnabled(True)
 
@@ -1447,17 +1292,13 @@ class SingleCamAnalysisApp(QMainWindow):
         if not self.cam.isOpened():
             QMessageBox.warning(self, "錯誤", "無法打開相機"); return
 
-        # 強制關閉自動模式
         self.cam.set(cv2.CAP_PROP_AUTO_WB, 0)
-        if sys.platform == 'win32':
-            self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
-        else:
-            self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
+        if sys.platform == 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+        else: self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
         self.cam.set(cv2.CAP_PROP_AUTOFOCUS, 0)
 
-        cw = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH))
-        ch = int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self._native_w = cw; self._native_h = ch
+        cw, ch = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH)), int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self._native_w, self._native_h = cw, ch
         self.spin_roi_w.setValue(cw); self.spin_roi_h.setValue(ch)
 
         self.combo_res.blockSignals(True)
@@ -1489,8 +1330,7 @@ class SingleCamAnalysisApp(QMainWindow):
         if not self.is_streaming:
             self.stream_thread = CameraThread(self.cam)
             if self.roi_applied:
-                self.stream_thread.set_roi(self.spin_roi_x.value(), self.spin_roi_y.value(),
-                                           self.spin_roi_w.value(), self.spin_roi_h.value(), True)
+                self.stream_thread.set_roi(self.spin_roi_x.value(), self.spin_roi_y.value(), self.spin_roi_w.value(), self.spin_roi_h.value(), True)
             if self.excl_applied:
                 self.stream_thread.set_excl(self.excl_x, self.excl_y, self.excl_w, self.excl_h, True)
             self.stream_thread.set_fps(self.spin_fps.value())
@@ -1509,8 +1349,7 @@ class SingleCamAnalysisApp(QMainWindow):
         if self.combo_cams.count() > 0 and "未找到" not in self.combo_cams.currentText():
             self.combo_cams.setCurrentIndex(0)
             self.open_camera()
-            if self.cam is not None and self.cam.isOpened() and not self.is_streaming:
-                self.toggle_stream()
+            if self.cam is not None and self.cam.isOpened() and not self.is_streaming: self.toggle_stream()
 
     def apply_resolution(self):
         if not self.cam or not self.cam.isOpened(): return
@@ -1520,10 +1359,8 @@ class SingleCamAnalysisApp(QMainWindow):
         was_streaming = self.is_streaming
         if was_streaming: self.toggle_stream()
 
-        if target_w == self._native_w and target_h == self._native_h:
-            self._output_w = None; self._output_h = None
-        else:
-            self._output_w = target_w; self._output_h = target_h
+        if target_w == self._native_w and target_h == self._native_h: self._output_w, self._output_h = None, None
+        else: self._output_w, self._output_h = target_w, target_h
 
         self.spin_roi_w.setValue(target_w)
         self.spin_roi_h.setValue(target_h)
@@ -1559,7 +1396,8 @@ class SingleCamAnalysisApp(QMainWindow):
         self._session_dir = os.path.join(result_root, basename)
         os.makedirs(self._session_dir, exist_ok=True)
         csv_filename = os.path.join(self._session_dir, f"{basename}.csv")
-
+        
+        self._summary_path = os.path.join(self._session_dir, f"{basename}_summary.txt")
         self._screenshot_dir = self._session_dir if self.chk_screenshot.isChecked() else ""
         
         try:
@@ -1576,17 +1414,52 @@ class SingleCamAnalysisApp(QMainWindow):
             self._shot_count   = 0
             self._start_time   = datetime.now()
 
+            self._sums = { "R": 0.0, "G": 0.0, "B": 0.0, "H": 0.0, "S": 0.0, "L": 0.0, "Intensity": 0.0, "Exposure": 0.0, "WB": 0.0 }
+            self._valid_counts = {k: 0 for k in self._sums.keys()}
+
             self.btn_record.setText("■ 停止記錄")
             self.btn_record.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;")
         except Exception as e:
             QMessageBox.warning(self, "記錄失敗", str(e))
 
     def _stop_recording(self):
+        if not self._recording: return
         self._recording = False
+        
+        end_time = datetime.now()
+        duration = (end_time - self._start_time).total_seconds()
+        try:
+            with open(self._summary_path, "w", encoding="utf-8") as f:
+                f.write("==================================================\n")
+                f.write("  Analysis Session Summary - 分析數據摘要\n")
+                f.write("==================================================\n")
+                f.write(f"Start Time:  {self._start_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"End Time:    {end_time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                f.write(f"Duration:    {duration:.1f} seconds\n")
+                f.write(f"Total Records: {self._record_count} lines\n")
+                f.write("--------------------------------------------------\n")
+                f.write("  Average Values (從開始到結束之平均值):\n")
+                f.write("--------------------------------------------------\n")
+
+                for k in ["Intensity", "L", "R", "G", "B", "H", "S", "Exposure", "WB"]:
+                    count = self._valid_counts.get(k, 0)
+                    if count > 0:
+                        avg  = self._sums[k] / count
+                        unit = "%" if k in ("L", "S") else ("°" if k == "H" else ("K" if k == "WB" else ""))
+                        label = "Intensity (光強)" if k == "Intensity" else ("Luminance (亮度)" if k == "L" else k)
+                        f.write(f"{label:<18}: {avg:>10.3f} {unit}\n")
+                    else:
+                        f.write(f"{k:<18}: {'N/A':>10}\n")
+                f.write("==================================================\n")
+            logging.info(f"摘要已儲存至 {self._summary_path}")
+        except Exception as e:
+            logging.error(f"寫入摘要 TXT 失敗: {e}")
+
         if self._csv_file:
             self._csv_file.close()
             self._csv_file = None
             self._csv_writer = None
+            
         self.btn_record.setText("▶ 開始記錄")
         self.btn_record.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;")
         self.lbl_record_status.setText("● 已停止記錄")
@@ -1594,8 +1467,16 @@ class SingleCamAnalysisApp(QMainWindow):
     def _write_record(self, stats: dict):
         if not self._recording or self._csv_writer is None: return
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        shot_filename = ""
         
+        for k in self._sums.keys():
+            val = stats.get(k)
+            if val is not None:
+                try:
+                    self._sums[k] += float(val)
+                    self._valid_counts[k] += 1
+                except (ValueError, TypeError): pass
+                    
+        shot_filename = ""
         if (self.chk_screenshot.isChecked() and self._screenshot_dir and self._latest_frame is not None
                 and (self._record_count % self.spin_shot_interval.value() == 0)):
             shot_name = f"frame_{self._record_count:06d}_{ts.replace(':', '-').replace(' ', '_')}.png"
@@ -1623,7 +1504,6 @@ class SingleCamAnalysisApp(QMainWindow):
         h_img, w_img = bgr_img.shape[:2]
         self._latest_frame = bgr_img.copy()
 
-        # 推送到其他頁面
         ntu_val_str = self.combo_ntu.currentText()
         if ntu_val_str.isdigit():
             ntu_val = int(ntu_val_str)
@@ -1635,16 +1515,11 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_ntu_status.setStyleSheet("color: #90CAF9; font-weight: bold; font-size: 13px; padding: 3px;")
             self.ntu_curve_page.update_measurement(None, stats)
 
-        # 推送至綜合預測分析
         self.comp_analysis_page.update_measurement(stats)
 
         hex_color = "#{:02X}{:02X}{:02X}".format(int(stats['R']), int(stats['G']), int(stats['B']))
         self.lbl_main.setText(f"當前平均顏色: {hex_color}")
-        self.lbl_main.setStyleSheet(f"""
-            font-size: 14px; font-weight: bold; padding: 4px;
-            background-color: {hex_color}; color: {"#000" if stats['L']>55 else "#FFF"};
-            border-radius: 4px;
-        """)
+        self.lbl_main.setStyleSheet(f"font-size: 14px; font-weight: bold; padding: 4px; background-color: {hex_color}; color: {'#000' if stats['L']>55 else '#FFF'}; border-radius: 4px;")
 
         self.lbl_r.setText(f"R: {int(stats['R'])}")
         self.lbl_g.setText(f"G: {int(stats['G'])}")
@@ -1661,9 +1536,7 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_res.setText(f"解析度: {stats['Resolution']}")
 
         curr_time = time.time()
-        if self._last_frame_time > 0:
-            fps = 1.0 / max(curr_time - self._last_frame_time, 0.001)
-            self.lbl_fps.setText(f"FPS: {fps:.1f}")
+        if self._last_frame_time > 0: self.lbl_fps.setText(f"FPS: {1.0 / max(curr_time - self._last_frame_time, 0.001):.1f}")
         self._last_frame_time = curr_time
 
         now = time.time()
@@ -1709,9 +1582,7 @@ class SingleCamAnalysisApp(QMainWindow):
             if "filename_prefix" in conf: self.edit_filename.setText(conf["filename_prefix"])
             if "screenshot_enabled" in conf: self.chk_screenshot.setChecked(conf["screenshot_enabled"])
             
-            # 載入綜合分析的權重
-            if "comp_weights" in conf:
-                self.comp_analysis_page.set_weights(conf["comp_weights"])
+            if "comp_weights" in conf: self.comp_analysis_page.set_weights(conf["comp_weights"])
 
             if "roi_include" in conf:
                 ri = conf["roi_include"]
@@ -1721,6 +1592,19 @@ class SingleCamAnalysisApp(QMainWindow):
                 self.spin_roi_h.setValue(ri.get("h", 9999))
                 self.roi_applied = ri.get("applied", False)
                 if self.roi_applied: self.lbl_inc_info.setText(f"X{ri['x']} Y{ri['y']}  {ri['w']}×{ri['h']}")
+
+            if "roi_exclude" in conf:
+                re = conf["roi_exclude"]
+                self.excl_x = re.get("x", 0)
+                self.excl_y = re.get("y", 0)
+                self.excl_w = re.get("w", 0)
+                self.excl_h = re.get("h", 0)
+                self.excl_applied = re.get("applied", False)
+                if self.excl_applied:
+                    self.lbl_exc_info.setText(f"X{self.excl_x} Y{self.excl_y}  {self.excl_w}×{self.excl_h}")
+                    self.image_label.set_exclude_rect_orig(self.excl_x, self.excl_y, self.excl_w, self.excl_h)
+                    
+            self._update_roi_mode_label()
 
         except Exception as e: logging.warning(f"載入設定檔失敗: {e}")
 
@@ -1733,11 +1617,16 @@ class SingleCamAnalysisApp(QMainWindow):
             "ntu_std":  self.combo_ntu.currentText(),
             "filename_prefix":     self.edit_filename.text(),
             "screenshot_enabled":  self.chk_screenshot.isChecked(),
-            "comp_weights": self.comp_analysis_page.get_weights(), # 存入權重
+            "comp_weights": self.comp_analysis_page.get_weights(),
             "roi_include": {
                 "x": self.spin_roi_x.value(), "y": self.spin_roi_y.value(),
                 "w": self.spin_roi_w.value(), "h": self.spin_roi_h.value(),
                 "applied": self.roi_applied
+            },
+            "roi_exclude": {
+                "x": self.excl_x, "y": self.excl_y,
+                "w": self.excl_w, "h": self.excl_h,
+                "applied": self.excl_applied
             }
         }
         try:
