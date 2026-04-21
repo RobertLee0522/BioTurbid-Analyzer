@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (
     QLabel, QPushButton, QGroupBox, QSpinBox, QMessageBox,
     QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton,
     QCheckBox, QTabWidget, QSizePolicy, QScrollArea, QTableWidget,
-    QTableWidgetItem, QHeaderView, QDoubleSpinBox
+    QTableWidgetItem, QHeaderView, QDoubleSpinBox, QFileDialog
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint
 from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
@@ -908,6 +908,7 @@ class SingleCamAnalysisApp(QMainWindow):
         self._record_count   = 0
         self._screenshot_dir = ""
         self._latest_frame   = None
+        self._save_dir       = ""  # 自訂儲存路徑
 
         self._setup_ui()
         self.timer_hw = QTimer(self)
@@ -1154,6 +1155,19 @@ class SingleCamAnalysisApp(QMainWindow):
         grp = self._grp("數值記錄")
         lay = QVBoxLayout(grp)
 
+        # 儲存路徑選擇
+        path_row = QHBoxLayout()
+        path_row.addWidget(QLabel("儲存路徑:"))
+        self.lbl_save_path = QLabel("(預設) 程式目錄/result")
+        self.lbl_save_path.setStyleSheet("color: #AAA; font-size: 12px;")
+        self.lbl_save_path.setWordWrap(True)
+        path_row.addWidget(self.lbl_save_path, 1)
+        self.btn_browse = QPushButton("瀏覽...")
+        self.btn_browse.setFixedWidth(60)
+        self.btn_browse.clicked.connect(self._browse_save_path)
+        path_row.addWidget(self.btn_browse)
+        lay.addLayout(path_row)
+
         fn_row = QHBoxLayout()
         fn_row.addWidget(QLabel("檔名前綴:"))
         self.edit_filename = QLineEdit("measurement")
@@ -1384,13 +1398,29 @@ class SingleCamAnalysisApp(QMainWindow):
             self.cam.set(cv2.CAP_PROP_FPS, float(val))
             if self.stream_thread: self.stream_thread.set_fps(val)
 
+    def _browse_save_path(self):
+        """開啟資料夾選擇對話框"""
+        dir_path = QFileDialog.getExistingDirectory(self, "選擇儲存資料夾", self._save_dir or os.path.expanduser("~"))
+        if dir_path:
+            self._save_dir = dir_path
+            # 顯示縮短的路徑
+            display_path = dir_path
+            if len(display_path) > 40:
+                display_path = "..." + display_path[-37:]
+            self.lbl_save_path.setText(display_path)
+            self.lbl_save_path.setStyleSheet("color: #00DC00; font-size: 12px;")
+
     def toggle_record(self):
         if not self._recording: self._start_recording()
         else: self._stop_recording()
 
     def _start_recording(self):
         prefix = self.edit_filename.text().strip() or "measurement"
-        result_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
+        # 使用自訂路徑或預設路徑
+        if self._save_dir and os.path.isdir(self._save_dir):
+            result_root = self._save_dir
+        else:
+            result_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         basename = f"{prefix}_{ts}"
         self._session_dir = os.path.join(result_root, basename)
@@ -1581,6 +1611,14 @@ class SingleCamAnalysisApp(QMainWindow):
             if "ntu_std" in conf:  self.combo_ntu.setCurrentText(str(conf["ntu_std"]))
             if "filename_prefix" in conf: self.edit_filename.setText(conf["filename_prefix"])
             if "screenshot_enabled" in conf: self.chk_screenshot.setChecked(conf["screenshot_enabled"])
+            if "save_dir" in conf:
+                self._save_dir = conf["save_dir"]
+                if os.path.isdir(self._save_dir):
+                    display_path = self._save_dir
+                    if len(display_path) > 40:
+                        display_path = "..." + display_path[-37:]
+                    self.lbl_save_path.setText(display_path)
+                    self.lbl_save_path.setStyleSheet("color: #00DC00; font-size: 12px;")
             
             if "comp_weights" in conf: self.comp_analysis_page.set_weights(conf["comp_weights"])
 
@@ -1617,6 +1655,7 @@ class SingleCamAnalysisApp(QMainWindow):
             "ntu_std":  self.combo_ntu.currentText(),
             "filename_prefix":     self.edit_filename.text(),
             "screenshot_enabled":  self.chk_screenshot.isChecked(),
+            "save_dir":            self._save_dir,
             "comp_weights": self.comp_analysis_page.get_weights(),
             "roi_include": {
                 "x": self.spin_roi_x.value(), "y": self.spin_roi_y.value(),
