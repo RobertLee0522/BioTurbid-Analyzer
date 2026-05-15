@@ -488,7 +488,7 @@ class NTUCurvePage(QWidget):
     """單一指標的 NTU 標準曲線比對頁面"""
 
     METRICS = ["Intensity", "Luminance", "R", "G", "B", "H", "S"]
-    NTU_VALS = [0, 20, 50, 100, 200]
+    NTU_VALS = sorted(NTUstandard.STANDARD_DB.keys())
 
     STAT_KEY = {
         "Intensity": "Intensity", "Luminance": "L",
@@ -606,9 +606,9 @@ class NTUCurvePage(QWidget):
         ax.tick_params(colors="#666", labelsize=9)
         for sp in ax.spines.values():
             sp.set_edgecolor("#2E2E2E")
-        ax.set_xlabel("NTU", color="#666", fontsize=9)
+        ax.set_xlabel("WBC", color="#666", fontsize=9)
         ax.set_ylabel(m, color="#666", fontsize=9)
-        ax.set_title(f"{m}  vs  NTU 標準曲線", color="#CCC", fontsize=11, pad=8)
+        ax.set_title(f"{m}  vs  WBC 標準曲線", color="#CCC", fontsize=11, pad=8)
         ax.grid(axis="y", color="#252525", linewidth=0.6, linestyle="--")
         ax.grid(axis="x", color="#252525", linewidth=0.4, linestyle="--")
 
@@ -651,17 +651,17 @@ class NTUCurvePage(QWidget):
 
         if self._current_ntu is not None:
             plot_x   = float(self._current_ntu)
-            ntu_lbl  = f"NTU {self._current_ntu}"
+            ntu_lbl  = f"WBC {self._current_ntu}"
         else:
             plot_x   = est_ntu
-            ntu_lbl  = f"NTU ≈ {est_ntu:.1f}"
+            ntu_lbl  = f"WBC ≈ {est_ntu:.1f}"
 
-        if plot_x <= 20: severity = "無感染"
-        elif plot_x <= 100: severity = "輕度"
-        else: severity = "重度"
-            
+        if plot_x <= 10: severity = "正常"
+        elif plot_x <= 100: severity = "偏高"
+        else: severity = "過高"
+
         ntu_lbl += f" 【{severity}】"
-        dot_c = "#00DC00" if plot_x <= 20 else ("#FFFF00" if plot_x <= 100 else "#FF4040")
+        dot_c = "#00DC00" if plot_x <= 10 else ("#FFFF00" if plot_x <= 100 else "#FF4040")
 
         self._dot.set_data([plot_x], [meas])
         self._dot.set_markeredgecolor(dot_c)
@@ -675,7 +675,7 @@ class NTUCurvePage(QWidget):
         self._ann.get_bbox_patch().set_edgecolor(dot_c)
         self.canvas.draw_idle()
 
-        icon = "🟢" if plot_x <= 20 else ("🟡" if plot_x <= 100 else "🔴")
+        icon = "🟢" if plot_x <= 10 else ("🟡" if plot_x <= 100 else "🔴")
         self.lbl_overall.setText(f"{icon}  {ntu_lbl}  ｜  量測值: {meas:.2f}")
         self.lbl_overall.setStyleSheet(f"font-size:15px; font-weight:bold; color:{dot_c}; padding:8px; border:2px solid {dot_c}; border-radius:6px;")
 
@@ -692,7 +692,7 @@ class ComprehensiveAnalysisPage(QWidget):
         "Intensity": "Intensity", "Luminance": "L",
         "R": "R", "G": "G", "B": "B", "H": "H", "S": "S"
     }
-    NTU_VALS = [0, 20, 50, 100, 200]
+    NTU_VALS = sorted(NTUstandard.STANDARD_DB.keys())
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -786,9 +786,10 @@ class ComprehensiveAnalysisPage(QWidget):
 
     def _normalize_value(self, m: str, val: float) -> float:
         db = NTUstandard.STANDARD_DB
-        v0 = db[0][m]
-        v200 = db[200][m]
-        diff = v200 - v0
+        keys = sorted(db.keys())
+        v0   = db[keys[0]][m]
+        vmax = db[keys[-1]][m]
+        diff = vmax - v0
         if abs(diff) < 1e-4: diff = 1e-4 if diff >= 0 else -1e-4
         return (val - v0) / diff * 100.0
 
@@ -832,9 +833,9 @@ class ComprehensiveAnalysisPage(QWidget):
         ax.tick_params(colors="#666", labelsize=9)
         for sp in ax.spines.values(): sp.set_edgecolor("#2E2E2E")
         
-        ax.set_xlabel("NTU 濁度", color="#CCC", fontsize=10)
+        ax.set_xlabel("WBC", color="#CCC", fontsize=10)
         ax.set_ylabel("綜合預測分數 (0~100 基準)", color="#CCC", fontsize=10)
-        ax.set_title("加權預測模型曲線", color="#378ADD", fontsize=12, pad=10)
+        ax.set_title("加權預測模型曲線 (WBC)", color="#378ADD", fontsize=12, pad=10)
         ax.grid(axis="y", color="#252525", linewidth=0.6, linestyle="--")
         ax.grid(axis="x", color="#252525", linewidth=0.4, linestyle="--")
 
@@ -872,11 +873,11 @@ class ComprehensiveAnalysisPage(QWidget):
         self._hline.set_ydata([live_score])
         self.canvas.draw_idle()
 
-        if est_ntu <= 20: severity, c = "無感染", "#00DC00"
-        elif est_ntu <= 100: severity, c = "輕度", "#FFFF00"
-        else: severity, c = "重度", "#FF4040"
-            
-        self.lbl_pred_result.setText(f"當前綜合分數: {live_score:.1f}  ➤  預測總合濁度: {est_ntu:.1f} NTU 【{severity}】")
+        if est_ntu <= 10: severity, c = "正常", "#00DC00"
+        elif est_ntu <= 100: severity, c = "偏高", "#FFFF00"
+        else: severity, c = "過高", "#FF4040"
+
+        self.lbl_pred_result.setText(f"當前綜合分數: {live_score:.1f}  ➤  預測 WBC: {est_ntu:.1f} 【{severity}】")
         self.lbl_pred_result.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {c}; background-color: #1A1A1A; padding: 12px; border: 2px solid {c}; border-radius: 8px;")
 
 # ─────────────────────  MainApp  ──────────────────────────────
