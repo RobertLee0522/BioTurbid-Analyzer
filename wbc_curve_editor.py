@@ -24,9 +24,16 @@ from PyQt5.QtWidgets import (
     QDialog, QDialogButtonBox, QScrollArea, QFrame, QMessageBox,
     QFileDialog, QSpinBox, QDoubleSpinBox, QAbstractItemView, QTextEdit,
     QSizePolicy, QGridLayout, QStackedWidget, QTabWidget,
+    QProgressBar, QCheckBox, QListWidget, QListWidgetItem,
 )
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor, QBrush, QFont, QPixmap
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QRect, QPoint
+from PyQt5.QtGui import QColor, QBrush, QFont, QPixmap, QPainter, QPen
+
+try:
+    import cv2 as _cv2
+    _HAS_CV2 = True
+except ImportError:
+    _HAS_CV2 = False
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -100,6 +107,49 @@ def get_representative_png(folder_name: str):
     folder = DATA_DIR / folder_name
     pngs = sorted(folder.glob("frame_*.png"))
     return pngs[len(pngs) // 2] if pngs else None
+
+
+def measure_folder(folder_path: Path, roi=None) -> dict:
+    """
+    讀取資料夾內所有 frame PNG，套用 ROI，回傳各指標的平均值。
+    roi: (x, y, w, h) 以原始圖片像素為單位，None = 全圖。
+    """
+    if not _HAS_CV2:
+        return None
+    pngs = sorted(folder_path.glob("frame_*.png"))
+    if not pngs:
+        return None
+
+    accum = {k: [] for k in ("R", "G", "B", "Intensity", "Luminance", "H", "S")}
+    for png in pngs:
+        img = _cv2.imread(str(png))
+        if img is None:
+            continue
+        if roi:
+            x, y, w, h = roi
+            img = img[y:y + h, x:x + w]
+            if img.size == 0:
+                continue
+
+        rgb = _cv2.cvtColor(img, _cv2.COLOR_BGR2RGB).astype(float)
+        r = float(rgb[:, :, 0].mean())
+        g = float(rgb[:, :, 1].mean())
+        b = float(rgb[:, :, 2].mean())
+        intensity = (r + g + b) / 3.0
+        luminance = intensity / 255.0 * 100.0
+
+        hsv = _cv2.cvtColor(img, _cv2.COLOR_BGR2HSV).astype(float)
+        h_val = float(hsv[:, :, 0].mean()) * 2.0          # 0–360°
+        s_val = float(hsv[:, :, 1].mean()) / 255.0 * 100.0  # 0–100%
+
+        accum["R"].append(r);   accum["G"].append(g);   accum["B"].append(b)
+        accum["Intensity"].append(intensity)
+        accum["Luminance"].append(luminance)
+        accum["H"].append(h_val);  accum["S"].append(s_val)
+
+    if not accum["R"]:
+        return None
+    return {k: sum(v) / len(v) for k, v in accum.items()}
 
 
 def save_cache(points):
@@ -613,6 +663,285 @@ class ComprehensiveWidget(QWidget):
         )
 
 
+# ─────────────────────────── ROI 選取元件 ────────────────────────
+class ROIImageWidget(QWidget):
+    """顯示圖片並讓使用者拖曳框選 ROI 的元件。"""
+    roi_updated = pyqtSignal(tuple)   # (x, y, w, h) 圖片座標，或 () 表示清除
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pm      = None
+        self._im_w = self._im_h = 1
+        self._roi     = None   # QRect（widget 座標）
+        self._drawing = False
+        self._p0      = None
+        self.setMinimumSize(520, 390)
+        self.setCursor(Qt.CrossCursor)
+        self.setStyleSheet("background:#0A0A0A;")
+
+    def load(self, path):
+        self._pm  = QPixmap(str(path))
+        self._im_w = self._pm.width()
+        self._im_h = self._pm.height()
+        self._roi  = None
+        self.update()
+
+    def clear_roi(self):
+        self._roi = None
+        self.update()
+        self.roi_updated.emit(())
+
+    def _layout(self):
+        """回傳 (x_off, y_off, scaled_w, scaled_h)。"""
+        if not self._pm:
+            return 0, 0, self.width(), self.height()
+        ratio = min(self.width() / self._im_w, self.height() / self._im_h)
+        sw = int(self._im_w * ratio)
+        sh = int(self._im_h * ratio)
+        return (self.width() - sw) // 2, (self.height() - sh) // 2, sw, sh
+
+    def _to_img(self, pt: QPoint):
+        xo, yo, sw, sh = self._layout()
+        return (
+            int((pt.x() - xo) / sw * self._im_w),
+            int((pt.y() - yo) / sh * self._im_h),
+        )
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drawing = True
+            self._p0 = e.pos()
+            self._roi = QRect(e.pos(), e.pos())
+
+    def mouseMoveEvent(self, e):
+        if self._drawing:
+            self._roi = QRect(self._p0, e.pos()).normalized()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._drawing:
+            self._drawing = False
+            self._roi = QRect(self._p0, e.pos()).normalized()
+            self.update()
+            x0, y0 = self._to_img(self._roi.topLeft())
+            x1, y1 = self._to_img(self._roi.bottomRight())
+            x0 = max(0, min(x0, self._im_w - 1))
+            y0 = max(0, min(y0, self._im_h - 1))
+            x1 = max(x0 + 1, min(x1, self._im_w))
+            y1 = max(y0 + 1, min(y1, self._im_h))
+            self.roi_updated.emit((x0, y0, x1 - x0, y1 - y0))
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#0A0A0A"))
+        if self._pm:
+            xo, yo, sw, sh = self._layout()
+            p.drawPixmap(xo, yo, sw, sh, self._pm)
+        if self._roi and not self._roi.isEmpty():
+            p.setPen(QPen(QColor("#FF4444"), 2, Qt.DashLine))
+            p.setBrush(QBrush(QColor(255, 68, 68, 30)))
+            p.drawRect(self._roi)
+
+
+# ─────────────────────────── 重新量測對話框 ──────────────────────
+class RemeasureDialog(QDialog):
+    """選取 ROI → 對選取的樣本資料夾重新跑數值量測。"""
+
+    def __init__(self, points: list, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("重新量測 — 選取偵測範圍 ROI")
+        self.resize(1150, 700)
+        self.setStyleSheet(f"background:{DARK_BG}; color:#E0E0E0;")
+        self.points   = points
+        self._roi     = None    # (x, y, w, h) or None
+        self._results = {}      # name → new stats
+
+        self._build_ui()
+        if self.lst.count() > 0:
+            self.lst.setCurrentRow(0)
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        hdr = QLabel("🔬  在右側圖片上拖曳滑鼠框選偵測範圍，然後點「開始量測」")
+        hdr.setStyleSheet("font-size:14px; font-weight:bold; color:#378ADD; padding:6px;")
+        root.addWidget(hdr)
+
+        body = QHBoxLayout()
+        body.setSpacing(8)
+
+        # ── 左：樣本清單 ──
+        lf = QFrame()
+        lf.setFixedWidth(250)
+        lf.setStyleSheet(
+            f"QFrame {{ background:{PANEL_BG}; border:1px solid #333; border-radius:5px; }}"
+        )
+        ll = QVBoxLayout(lf)
+        ll.setContentsMargins(8, 8, 8, 8)
+        ll.setSpacing(6)
+
+        ll.addWidget(self._sec("選擇要重新量測的樣本"))
+
+        self.chk_all = QCheckBox("全選 / 全不選")
+        self.chk_all.setChecked(True)
+        self.chk_all.setStyleSheet("color:#CCC; font-size:12px; border:none;")
+        self.chk_all.stateChanged.connect(self._toggle_all)
+        ll.addWidget(self.chk_all)
+
+        self.lst = QListWidget()
+        self.lst.setStyleSheet(f"""
+            QListWidget {{ background:#181818; color:#DDD;
+                           border:none; font-size:11px; }}
+            QListWidget::item {{ padding:5px; }}
+            QListWidget::item:selected {{ background:{ROW_SEL}; }}
+        """)
+        self.lst.currentRowChanged.connect(self._on_row_changed)
+
+        for p in sorted(self.points, key=lambda x: (x["wbc"], x["name"])):
+            item = QListWidgetItem(f"WBC:{p['wbc']}  {p['name']}")
+            item.setData(Qt.UserRole, p["name"])
+            item.setCheckState(Qt.Checked)
+            self.lst.addItem(item)
+
+        ll.addWidget(self.lst)
+        body.addWidget(lf)
+
+        # ── 右：圖片 + ROI ──
+        rf = QWidget()
+        rl = QVBoxLayout(rf)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(6)
+
+        self.roi_wgt = ROIImageWidget()
+        self.roi_wgt.roi_updated.connect(self._on_roi)
+        rl.addWidget(self.roi_wgt, 1)
+
+        bar = QHBoxLayout()
+        self.lbl_roi = QLabel("ROI: 未設定（量測全圖）")
+        self.lbl_roi.setStyleSheet("color:#FFD93D; font-size:12px; border:none;")
+        btn_clr = QPushButton("清除 ROI")
+        btn_clr.setStyleSheet(
+            "QPushButton { background:#2A2A2A; color:#CCC; border:1px solid #444;"
+            " padding:5px 12px; border-radius:3px; }"
+            " QPushButton:hover { background:#333; }"
+        )
+        btn_clr.clicked.connect(self._clear_roi)
+        bar.addWidget(self.lbl_roi)
+        bar.addStretch()
+        bar.addWidget(btn_clr)
+        rl.addLayout(bar)
+
+        body.addWidget(rf, 1)
+        root.addLayout(body)
+
+        # ── 進度條 ──
+        self.prog = QProgressBar()
+        self.prog.setVisible(False)
+        self.prog.setStyleSheet(
+            "QProgressBar { background:#1C1C1C; color:#FFF; border:1px solid #333;"
+            " border-radius:4px; text-align:center; }"
+            " QProgressBar::chunk { background:#378ADD; border-radius:3px; }"
+        )
+        root.addWidget(self.prog)
+
+        # ── 底部按鈕 ──
+        btn_row = QHBoxLayout()
+        self.btn_go = QPushButton("▶  開始量測")
+        btn_cancel  = QPushButton("取消")
+        self.btn_go.setStyleSheet(
+            "QPushButton { background:#1A4A1A; color:#00DC00; border:1px solid #00DC00;"
+            " padding:10px 28px; border-radius:4px; font-weight:bold; font-size:13px; }"
+            " QPushButton:hover { background:#1E6A1E; }"
+        )
+        btn_cancel.setStyleSheet(
+            "QPushButton { background:#2A2A2A; color:#CCC; border:1px solid #444;"
+            " padding:10px 20px; border-radius:4px; }"
+            " QPushButton:hover { background:#333; }"
+        )
+        self.btn_go.clicked.connect(self._run)
+        btn_cancel.clicked.connect(self.reject)
+        btn_row.addStretch()
+        btn_row.addWidget(self.btn_go)
+        btn_row.addWidget(btn_cancel)
+        root.addLayout(btn_row)
+
+    def _sec(self, text):
+        lbl = QLabel(text)
+        lbl.setStyleSheet("color:#888; font-size:11px; border:none;")
+        return lbl
+
+    def _toggle_all(self, state):
+        for i in range(self.lst.count()):
+            self.lst.item(i).setCheckState(
+                Qt.Checked if state == Qt.Checked else Qt.Unchecked
+            )
+
+    def _on_row_changed(self, row):
+        if row < 0:
+            return
+        name = self.lst.item(row).data(Qt.UserRole)
+        png  = get_representative_png(name)
+        if png and png.exists():
+            self.roi_wgt.load(png)
+
+    def _on_roi(self, roi):
+        self._roi = roi if roi else None
+        if roi:
+            x, y, w, h = roi
+            self.lbl_roi.setText(f"ROI: x={x}  y={y}  w={w}  h={h}")
+        else:
+            self.lbl_roi.setText("ROI: 未設定（量測全圖）")
+
+    def _clear_roi(self):
+        self._roi = None
+        self.roi_wgt.clear_roi()
+        self.lbl_roi.setText("ROI: 未設定（量測全圖）")
+
+    def _selected_names(self):
+        return [
+            self.lst.item(i).data(Qt.UserRole)
+            for i in range(self.lst.count())
+            if self.lst.item(i).checkState() == Qt.Checked
+        ]
+
+    def _run(self):
+        if not _HAS_CV2:
+            QMessageBox.warning(self, "缺少套件",
+                "請先安裝 OpenCV：\npip install opencv-python")
+            return
+        names = self._selected_names()
+        if not names:
+            QMessageBox.warning(self, "警告", "請至少勾選一個樣本。")
+            return
+
+        self.btn_go.setEnabled(False)
+        self.prog.setMaximum(len(names))
+        self.prog.setValue(0)
+        self.prog.setVisible(True)
+        self._results = {}
+
+        for i, name in enumerate(names):
+            stats = measure_folder(DATA_DIR / name, self._roi)
+            if stats:
+                self._results[name] = stats
+            self.prog.setValue(i + 1)
+            QApplication.processEvents()
+
+        self.btn_go.setEnabled(True)
+
+        ok   = len(self._results)
+        fail = len(names) - ok
+        msg  = f"量測完成！\n✅ 成功更新：{ok} 筆"
+        if fail:
+            msg += f"\n⚠️ 找不到圖片：{fail} 筆"
+        QMessageBox.information(self, "完成", msg)
+        self.accept()
+
+    def get_results(self):
+        return self._results
+
+
 # ─────────────────────────── 圖片全覽對話框 ──────────────────────
 class ImageGalleryDialog(QDialog):
     """以格狀排列顯示一組樣本的代表縮圖。"""
@@ -788,16 +1117,21 @@ class CurveEditorWindow(QMainWindow):
         btn_gal_del.setStyleSheet(self._btn_style("#FF6B6B"))
         btn_export.setStyleSheet(self._btn_style("#00DC00", bold=True, border=True))
 
+        btn_remeasure = QPushButton("🔬 重新量測")
+        btn_remeasure.setStyleSheet(self._btn_style("#5599FF"))
+
         btn_reload.clicked.connect(self._reload_data)
         btn_restore.clicked.connect(self._restore_all)
         btn_gal_act.clicked.connect(lambda: self._show_gallery(active=True))
         btn_gal_del.clicked.connect(lambda: self._show_gallery(active=False))
         btn_export.clicked.connect(self._export)
+        btn_remeasure.clicked.connect(self._remeasure)
 
         ll.addWidget(btn_reload)
         ll.addWidget(btn_restore)
         ll.addWidget(btn_gal_act)
         ll.addWidget(btn_gal_del)
+        ll.addWidget(btn_remeasure)
         ll.addWidget(btn_export)
 
         root.addWidget(left)
@@ -1323,6 +1657,37 @@ class CurveEditorWindow(QMainWindow):
                 save_cache(new_pts)
                 self._selected_name = None
                 self._refresh()
+
+    def _remeasure(self):
+        """開啟重新量測對話框，讓使用者框選 ROI 後重新計算各指標。"""
+        if not _HAS_CV2:
+            QMessageBox.warning(
+                self, "缺少套件",
+                "請先安裝 OpenCV：\npip install opencv-python"
+            )
+            return
+        if not self.points:
+            QMessageBox.warning(self, "警告", "目前沒有任何資料點。")
+            return
+
+        dlg = RemeasureDialog(self.points, self)
+        if dlg.exec_() == QDialog.Accepted:
+            results = dlg.get_results()
+            if not results:
+                return
+            for p in self.points:
+                if p["name"] in results:
+                    new_stats = results[p["name"]]
+                    for metric in METRICS:
+                        if metric in new_stats:
+                            p[metric] = new_stats[metric]
+            save_cache(self.points)
+            self._img_cache.clear()
+            self._refresh()
+            QMessageBox.information(
+                self, "完成",
+                f"已更新 {len(results)} 筆資料點的量測數值。"
+            )
 
     # ─────────────────────── 縮圖 ────────────────────────────────
     def _get_thumb(self, name: str, w: int = 160, h: int = 120):

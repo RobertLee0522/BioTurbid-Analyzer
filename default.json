@@ -1,10 +1,11 @@
 {
-    "exposure": -5,
+    "exposure": -8,
     "wb": 4600,
     "fps": 2,
-    "ntu_std": "200",
+    "ntu_std": "不比對",
     "filename_prefix": "200NTU",
     "screenshot_enabled": true,
+    "save_dir": "",
     "comp_weights": {
         "Intensity": 0.3,
         "G": 0.15,
