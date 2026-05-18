@@ -911,6 +911,7 @@ class SingleCamAnalysisApp(QMainWindow):
         self._save_dir       = ""  # 自訂儲存路徑
 
         self._setup_ui()
+        self.btn_record.setEnabled(False)
         self.timer_hw = QTimer(self)
         self.timer_hw.timeout.connect(self.update_hw_stats)
         self.timer_hw.start(1000)
@@ -1353,10 +1354,13 @@ class SingleCamAnalysisApp(QMainWindow):
             self.stream_thread.start()
             self.btn_start.setText("停止讀取")
             self.is_streaming = True
+            self.btn_record.setEnabled(True)
         else:
+            if self._recording: self._stop_recording()
             if self.stream_thread: self.stream_thread.stop(); self.stream_thread = None
             self.btn_start.setText("開始讀取")
             self.is_streaming = False
+            self.btn_record.setEnabled(False)
 
     def auto_connect(self):
         self.scan_cameras()
@@ -1459,7 +1463,7 @@ class SingleCamAnalysisApp(QMainWindow):
         end_time = datetime.now()
         duration = (end_time - self._start_time).total_seconds()
         try:
-            with open(self._summary_path, "w", encoding="utf-8") as f:
+            with open(self._summary_path, "w", encoding="utf-8-sig") as f:
                 f.write("==================================================\n")
                 f.write("  Analysis Session Summary - 分析數據摘要\n")
                 f.write("==================================================\n")
