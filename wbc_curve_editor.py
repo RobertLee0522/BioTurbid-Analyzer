@@ -40,7 +40,11 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib
 import matplotlib.patches
-matplotlib.rcParams['font.sans-serif'] = ['Microsoft JhengHei', 'SimHei', 'Arial']
+matplotlib.rcParams['font.sans-serif'] = [
+    'PingFang TC', 'PingFang HK', 'PingFang SC', 
+    'Heiti TC', 'Heiti SC', 'Microsoft JhengHei', 
+    'SimHei', 'Arial'
+]
 matplotlib.rcParams['axes.unicode_minus'] = False
 
 # ─────────────────────────── 常數 ────────────────────────────────
