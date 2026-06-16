@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
     QFileDialog, QSpinBox, QDoubleSpinBox, QAbstractItemView, QTextEdit,
     QSizePolicy, QGridLayout, QStackedWidget, QTabWidget,
     QProgressBar, QCheckBox, QListWidget, QListWidgetItem,
+    QSplitter, QComboBox,
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QRect, QPoint
 from PyQt5.QtGui import QColor, QBrush, QFont, QPixmap, QPainter, QPen
@@ -46,6 +47,205 @@ matplotlib.rcParams['font.sans-serif'] = [
     'SimHei', 'Arial'
 ]
 matplotlib.rcParams['axes.unicode_minus'] = False
+
+
+# ─────────────────────────── 模型分析後端 (Orange / scikit-learn) ──────────
+# 「加入 orange package 讓使用者選擇分析模型」：
+#   優先使用 Orange 的 learner；若環境未安裝 Orange，
+#   自動退回 scikit-learn（提供相同的模型比較功能），App 仍可正常運作。
+import math
+
+_HAS_ORANGE = False
+_HAS_SKLEARN = False
+
+try:
+    from Orange.data import Domain, ContinuousVariable, Table as _OrangeTable
+    from Orange.regression import (
+        LinearRegressionLearner, RidgeRegressionLearner,
+        RandomForestRegressionLearner, TreeLearner,
+        KNNRegressionLearner, SVRLearner,
+    )
+    from Orange.evaluation import CrossValidation as _OrangeCV, RMSE as _OrangeRMSE, R2 as _OrangeR2
+    _HAS_ORANGE = True
+except Exception:
+    _HAS_ORANGE = False
+
+if not _HAS_ORANGE:
+    try:
+        from sklearn.linear_model import LinearRegression, Ridge
+        from sklearn.ensemble import RandomForestRegressor
+        from sklearn.tree import DecisionTreeRegressor
+        from sklearn.neighbors import KNeighborsRegressor
+        from sklearn.svm import SVR
+        from sklearn.model_selection import cross_val_predict, KFold
+        from sklearn.metrics import r2_score, mean_squared_error
+        _HAS_SKLEARN = True
+    except Exception:
+        _HAS_SKLEARN = False
+
+
+# 模型名稱（兩種後端共用同一組顯示名稱，方便切換）
+MODEL_NAMES = [
+    "線性迴歸 (Linear)",
+    "Ridge 迴歸",
+    "隨機森林 (RF)",
+    "決策樹 (Tree)",
+    "k-近鄰 (kNN)",
+    "支援向量 (SVR)",
+]
+
+
+class ModelEngine:
+    """統一的模型比較引擎：對外提供相同 API，內部依後端切換。"""
+
+    def __init__(self):
+        if _HAS_ORANGE:
+            self.backend = "Orange"
+        elif _HAS_SKLEARN:
+            self.backend = "scikit-learn"
+        else:
+            self.backend = None
+
+    @property
+    def available(self) -> bool:
+        return self.backend is not None
+
+    # ── Orange learner 工廠 ───────────────────────────────────────
+    def _orange_learner(self, name, n):
+        if name.startswith("線性"):
+            return LinearRegressionLearner()
+        if name.startswith("Ridge"):
+            return RidgeRegressionLearner()
+        if name.startswith("隨機森林"):
+            return RandomForestRegressionLearner(n_estimators=120, random_state=0)
+        if name.startswith("決策樹"):
+            return TreeLearner()
+        if name.startswith("k-近鄰"):
+            return KNNRegressionLearner(n_neighbors=min(3, max(1, n - 1)))
+        if name.startswith("支援向量"):
+            return SVRLearner()
+        return LinearRegressionLearner()
+
+    def _sklearn_estimator(self, name, n):
+        if name.startswith("線性"):
+            return LinearRegression()
+        if name.startswith("Ridge"):
+            return Ridge(alpha=1.0)
+        if name.startswith("隨機森林"):
+            return RandomForestRegressor(n_estimators=120, random_state=0)
+        if name.startswith("決策樹"):
+            return DecisionTreeRegressor(random_state=0)
+        if name.startswith("k-近鄰"):
+            return KNeighborsRegressor(n_neighbors=min(3, max(1, n - 1)))
+        if name.startswith("支援向量"):
+            return SVR()
+        return LinearRegression()
+
+    def _orange_table(self, X, y):
+        attrs = [ContinuousVariable(m) for m in METRICS]
+        domain = Domain(attrs, ContinuousVariable("target"))
+        return _OrangeTable.from_numpy(domain, X, y)
+
+    def evaluate(self, X, y, names, k):
+        """交叉驗證，回傳 [{name, r2, rmse}, ...]（依 R² 由高到低排序）。"""
+        n = len(y)
+        k = max(2, min(k, n))
+        out = []
+        if self.backend == "Orange":
+            table = self._orange_table(X, y)
+            learners = [self._orange_learner(nm, n) for nm in names]
+            res = _OrangeCV(k=k)(table, learners)
+            r2_arr = _OrangeR2(res)
+            rmse_arr = _OrangeRMSE(res)
+            for nm, r2v, rm in zip(names, r2_arr, rmse_arr):
+                out.append({"name": nm, "r2": float(r2v), "rmse": float(rm)})
+        else:
+            cv = KFold(n_splits=k, shuffle=True, random_state=0)
+            for nm in names:
+                est = self._sklearn_estimator(nm, n)
+                try:
+                    yp = cross_val_predict(est, X, y, cv=cv)
+                    r2v = float(r2_score(y, yp))
+                    rm = float(math.sqrt(mean_squared_error(y, yp)))
+                except Exception:
+                    r2v, rm = float("nan"), float("nan")
+                out.append({"name": nm, "r2": r2v, "rmse": rm})
+        out.sort(key=lambda d: (d["r2"] if not math.isnan(d["r2"]) else -1e9), reverse=True)
+        return out
+
+    def _fitted_predictor(self, name, X, y):
+        """以全部資料訓練指定模型，回傳 (predict 函式, 已訓練的模型物件)。"""
+        n = len(y)
+        if self.backend == "Orange":
+            table = self._orange_table(X, y)
+            learner = self._orange_learner(name, n)
+            model = learner(table)
+            attrs = [ContinuousVariable(m) for m in METRICS]
+            domain = Domain(attrs, ContinuousVariable("target"))
+
+            def predict(Xq):
+                qt = _OrangeTable.from_numpy(domain, Xq, np.zeros(len(Xq)))
+                return np.asarray(model(qt), dtype=float)
+
+            return predict, model
+        else:
+            est = self._sklearn_estimator(name, n)
+            est.fit(X, y)
+            return (lambda Xq: np.asarray(est.predict(Xq), dtype=float)), est
+
+    def fit_predict(self, name, X, y, X_query):
+        """以全部資料訓練指定模型，回傳對 X_query 的預測值。"""
+        predict, _ = self._fitted_predictor(name, X, y)
+        return predict(X_query)
+
+    @staticmethod
+    def _perm_importance(predict, X, y, n_repeats=12):
+        """模型無關的排列重要度：打亂某欄後 MSE 的增加量（越大越重要）。"""
+        rng = np.random.default_rng(0)
+        base = float(np.mean((y - predict(X)) ** 2))
+        imp = np.zeros(X.shape[1])
+        for j in range(X.shape[1]):
+            scores = []
+            for _ in range(n_repeats):
+                Xp = X.copy()
+                rng.shuffle(Xp[:, j])
+                scores.append(float(np.mean((y - predict(Xp)) ** 2)))
+            imp[j] = np.mean(scores) - base
+        return imp
+
+    def feature_importance(self, name, X, y):
+        """
+        回傳 (values, kind)：
+          - 線性 / Ridge → 標準化係數         kind="coef"
+          - 隨機森林 / 決策樹 → 內建重要度     kind="importance"
+          - kNN / SVR（或無法取得時）→ 排列重要度 kind="permutation"
+        values 長度 = len(METRICS)，順序與 METRICS 一致。
+        """
+        predict, model = self._fitted_predictor(name, X, y)
+
+        if self.backend == "Orange":
+            skl = getattr(model, "skl_model", None)
+            if skl is not None:
+                if hasattr(skl, "feature_importances_"):
+                    return np.asarray(skl.feature_importances_, dtype=float), "importance"
+                if hasattr(skl, "coef_"):
+                    coef = np.ravel(np.asarray(skl.coef_, dtype=float))
+                    return self._standardize_coef(coef, X), "coef"
+            return self._perm_importance(predict, X, y), "permutation"
+
+        # scikit-learn 後端
+        if name.startswith("線性") or name.startswith("Ridge"):
+            coef = np.ravel(np.asarray(model.coef_, dtype=float))
+            return self._standardize_coef(coef, X), "coef"
+        if name.startswith("隨機森林") or name.startswith("決策樹"):
+            return np.asarray(model.feature_importances_, dtype=float), "importance"
+        return self._perm_importance(predict, X, y), "permutation"
+
+    @staticmethod
+    def _standardize_coef(coef, X):
+        """把原始係數換算成『標準化係數』(乘上各欄標準差)，讓不同單位的指標可比較。"""
+        sd = X.std(axis=0)
+        return coef * sd
 
 # ─────────────────────────── 常數 ────────────────────────────────
 METRICS = ["Intensity", "Luminance", "R", "G", "B", "H", "S"]
@@ -528,9 +728,17 @@ class ComprehensiveWidget(QWidget):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
 
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
+        splitter.setStyleSheet(
+            "QSplitter::handle { background:#CCCCCC; }"
+            " QSplitter::handle:hover { background:#378ADD; }"
+        )
+
         # 左：權重面板
         left = QFrame()
-        left.setFixedWidth(220)
+        left.setMinimumWidth(190)
         left.setStyleSheet(
             f"QFrame {{ background:{PANEL_BG}; border:1px solid #333; border-radius:6px; }}"
         )
@@ -603,7 +811,12 @@ class ComprehensiveWidget(QWidget):
         ll.addWidget(btn_load_w)
         ll.addWidget(btn_reset)
 
-        root.addWidget(left)
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setWidget(left)
+        left_scroll.setMinimumWidth(200)
+        left_scroll.setStyleSheet("QScrollArea { border:none; background:transparent; }")
+        splitter.addWidget(left_scroll)
 
         # 右：圖表
         right = QWidget()
@@ -627,7 +840,11 @@ class ComprehensiveWidget(QWidget):
         )
         rl.addWidget(self.lbl_result)
 
-        root.addWidget(right, 1)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([230, 900])
+        root.addWidget(splitter)
 
     def current_weights(self) -> dict:
         """回傳目前各指標的歸一化權重（供外部讀取）。"""
@@ -657,6 +874,18 @@ class ComprehensiveWidget(QWidget):
             sp.setValue(self.DEFAULT_WEIGHTS.get(m, 0.10))
             sp.blockSignals(False)
         self._on_weight_changed()
+
+    def apply_weights(self, weights: dict):
+        """由外部（模型診斷）套用一組權重，未列出的指標權重歸 0。"""
+        for m, sp in self.spinboxes.items():
+            sp.blockSignals(True)
+            sp.setValue(float(weights.get(m, 0.0)))
+            sp.blockSignals(False)
+        self._on_weight_changed()
+
+    def last_r2_text(self) -> str:
+        """回傳最近一次重畫的綜合預測 R²（字串），供外部顯示。"""
+        return getattr(self, "_last_r2_text", "--")
 
     def _save_weights(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -756,6 +985,7 @@ class ComprehensiveWidget(QWidget):
             ss_tot = np.sum((score_a - score_a.mean()) ** 2)
             r2     = 1.0 - ss_res / ss_tot if ss_tot > 1e-10 else 0.0
             r2_text = f"{r2:.4f}"
+            self._last_r2_text = r2_text
 
             ax.plot(x_fine, poly(x_fine), color=CH_LINE, linewidth=2.2,
                     alpha=0.7, zorder=2, linestyle="--", label="趨勢線")
@@ -1719,12 +1949,574 @@ class CorrelationWidget(QWidget):
         )
 
 
+# ─────────────────────────── 模型選擇元件 ────────────────────────
+MODEL_CONFIG_PATH = Path(__file__).resolve().parent / "model_config.json"
+
+
+class ModelSelectionWidget(QWidget):
+    """
+    模型選擇與比較：
+      - 以 Orange（或 scikit-learn 後備）對多種迴歸模型做交叉驗證
+      - 依 R² 排名，自動標出「最相關」的模型
+      - 使用者可挑選一個模型「保留」（存進 model_config.json）並畫出預測曲線
+      - 由診斷結果取前 N 名指標，一鍵推導並套用至「綜合預測」權重
+    """
+
+    # 要求把推導出的權重套到綜合預測（dict: metric→weight）+ 說明文字
+    weights_suggested = pyqtSignal(dict, str)
+
+    def __init__(self, points: list, parent=None):
+        super().__init__(parent)
+        self.points = points
+        self.target = "wbc"
+        self.engine = ModelEngine()
+        self._results = []          # evaluate() 的結果
+        self._kept_name = None      # 目前保留的模型名稱
+        self.setStyleSheet(f"background:{DARK_BG}; color:#E0E0E0;")
+        self._setup_ui()
+        self._load_kept()
+        self._evaluate()
+
+    # ── 對外 API（與其他分頁一致）─────────────────────────────────
+    def update_points(self, points: list):
+        self.points = points
+        self._evaluate()
+
+    def update_target(self, target: str):
+        self.target = target
+        self._load_kept()
+        self._evaluate()
+
+    # ── UI ──────────────────────────────────────────────────────
+    def _setup_ui(self):
+        root = QHBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(8)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setStyleSheet(
+            "QSplitter::handle { background:#CCCCCC; }"
+            " QSplitter::handle:horizontal { width:6px; }"
+        )
+
+        # ── 左：控制面板（可捲動）──
+        left = QFrame()
+        left.setStyleSheet(
+            f"QFrame {{ background:{PANEL_BG}; border:1px solid #333; border-radius:6px; }}"
+        )
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(10, 10, 10, 10)
+        ll.setSpacing(8)
+
+        title = QLabel("🤖 分析模型選擇")
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet("font-size:14px; font-weight:bold; color:#378ADD; border:none;")
+        ll.addWidget(title)
+
+        backend_txt = (f"後端：{self.engine.backend}" if self.engine.available
+                       else "⚠ 未安裝 Orange 或 scikit-learn")
+        self.lbl_backend = QLabel(backend_txt)
+        self.lbl_backend.setWordWrap(True)
+        self.lbl_backend.setStyleSheet(
+            f"color:{'#117733' if self.engine.available else '#CC2222'};"
+            " font-size:11px; border:none;"
+        )
+        ll.addWidget(self.lbl_backend)
+
+        if not _HAS_ORANGE:
+            tip = QLabel("（建議安裝 Orange：pip install Orange3，\n目前以 scikit-learn 後備執行）")
+            tip.setWordWrap(True)
+            tip.setStyleSheet("color:#888; font-size:10px; border:none;")
+            ll.addWidget(tip)
+
+        sel_lbl = QLabel("要比較的模型：")
+        sel_lbl.setStyleSheet("color:#555; font-size:11px; border:none; padding-top:4px;")
+        ll.addWidget(sel_lbl)
+
+        self.model_checks = {}
+        for nm in MODEL_NAMES:
+            cb = QCheckBox(nm)
+            cb.setChecked(True)
+            cb.setStyleSheet("color:#333; font-size:12px; border:none;")
+            ll.addWidget(cb)
+            self.model_checks[nm] = cb
+
+        # k 折
+        kf_row = QHBoxLayout()
+        kf_lbl = QLabel("交叉驗證 k 折：")
+        kf_lbl.setStyleSheet("color:#555; font-size:11px; border:none;")
+        self.spin_k = QSpinBox()
+        self.spin_k.setRange(2, 10)
+        self.spin_k.setValue(5)
+        self.spin_k.setStyleSheet(
+            "QSpinBox { background:#FFF; color:#333; border:1px solid #AAA; padding:3px; }"
+        )
+        kf_row.addWidget(kf_lbl)
+        kf_row.addWidget(self.spin_k)
+        ll.addLayout(kf_row)
+
+        btn_eval = QPushButton("🔄 重新評估模型")
+        btn_eval.setStyleSheet(
+            "QPushButton { background:#1A3A1A; color:#00DC00; border:1px solid #00DC00;"
+            " padding:7px; border-radius:4px; font-weight:bold; font-size:12px; }"
+            " QPushButton:hover { background:#1E5A1E; }"
+        )
+        btn_eval.clicked.connect(self._evaluate)
+        ll.addWidget(btn_eval)
+
+        ll.addSpacing(6)
+        keep_lbl = QLabel("保留模型：")
+        keep_lbl.setStyleSheet("color:#555; font-size:11px; border:none;")
+        ll.addWidget(keep_lbl)
+
+        self.combo_keep = QComboBox()
+        self.combo_keep.setStyleSheet(
+            "QComboBox { background:#FFF; color:#333; border:1px solid #AAA; padding:5px; }"
+        )
+        self.combo_keep.currentTextChanged.connect(self._on_keep_combo_changed)
+        ll.addWidget(self.combo_keep)
+
+        btn_keep = QPushButton("💾 保留此模型")
+        btn_keep.setStyleSheet(
+            "QPushButton { background:#252525; color:#378ADD; border:1px solid #444;"
+            " padding:7px; border-radius:4px; font-weight:bold; }"
+            " QPushButton:hover { background:#333; }"
+        )
+        btn_keep.clicked.connect(self._keep_selected)
+        ll.addWidget(btn_keep)
+
+        self.lbl_kept = QLabel("尚未保留任何模型")
+        self.lbl_kept.setWordWrap(True)
+        self.lbl_kept.setStyleSheet("color:#117733; font-size:11px; border:none; padding-top:4px;")
+        ll.addWidget(self.lbl_kept)
+
+        ll.addStretch()
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setWidget(left)
+        left_scroll.setMinimumWidth(210)
+        left_scroll.setStyleSheet("QScrollArea { border:none; background:transparent; }")
+
+        # ── 右：圖表 ──
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(4)
+
+        # 上：模型比較 / 預測；下：模型診斷（特徵重要度）——上下可拖曳縮放
+        v_split = QSplitter(Qt.Vertical)
+        v_split.setChildrenCollapsible(False)
+        v_split.setHandleWidth(6)
+        v_split.setStyleSheet(
+            "QSplitter::handle { background:#CCCCCC; }"
+            " QSplitter::handle:hover { background:#378ADD; }"
+        )
+
+        self.figure = Figure(facecolor=CH_BG)
+        self.canvas = FigureCanvas(self.figure)
+        self.canvas.setStyleSheet(f"background:{CH_BG};")
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        v_split.addWidget(self.canvas)
+
+        # ── 模型診斷區 ──
+        diag_box = QFrame()
+        diag_box.setStyleSheet(
+            f"QFrame {{ background:{CH_BG}; border:1px solid #CFCFCF; border-radius:6px; }}"
+        )
+        dl = QVBoxLayout(diag_box)
+        dl.setContentsMargins(6, 4, 6, 6)
+        dl.setSpacing(2)
+
+        diag_title = QLabel("📈 模型診斷 — 特徵重要度 / 係數")
+        diag_title.setStyleSheet(
+            "font-size:12px; font-weight:bold; color:#378ADD; border:none;"
+        )
+        dl.addWidget(diag_title)
+
+        self.diag_figure = Figure(facecolor=CH_BG)
+        self.diag_canvas = FigureCanvas(self.diag_figure)
+        self.diag_canvas.setStyleSheet(f"background:{CH_BG};")
+        self.diag_canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        dl.addWidget(self.diag_canvas, 1)
+
+        self.lbl_diag = QLabel("選定模型後，這裡顯示各指標對預測的貢獻。")
+        self.lbl_diag.setWordWrap(True)
+        self.lbl_diag.setStyleSheet("color:#666; font-size:11px; border:none;")
+        dl.addWidget(self.lbl_diag)
+
+        # ── 串接流程：取前 N 名指標 → 套用到綜合預測權重 ──
+        apply_row = QHBoxLayout()
+        apply_row.setSpacing(6)
+        apply_lbl = QLabel("保留前")
+        apply_lbl.setStyleSheet("color:#555; font-size:11px; border:none;")
+        self.spin_topn = QSpinBox()
+        self.spin_topn.setRange(1, len(METRICS))
+        self.spin_topn.setValue(3)
+        self.spin_topn.setStyleSheet(
+            "QSpinBox { background:#FFF; color:#333; border:1px solid #AAA; padding:2px; }"
+        )
+        apply_lbl2 = QLabel("名指標")
+        apply_lbl2.setStyleSheet("color:#555; font-size:11px; border:none;")
+        btn_apply = QPushButton("⚡ 套用至綜合預測權重")
+        btn_apply.setStyleSheet(
+            "QPushButton { background:#1E2E40; color:#FFD93D; border:1px solid #FFD93D;"
+            " padding:6px 10px; border-radius:4px; font-weight:bold; font-size:12px; }"
+            " QPushButton:hover { background:#2A3E55; }"
+        )
+        btn_apply.clicked.connect(self._apply_to_comprehensive)
+        apply_row.addWidget(apply_lbl)
+        apply_row.addWidget(self.spin_topn)
+        apply_row.addWidget(apply_lbl2)
+        apply_row.addWidget(btn_apply, 1)
+        dl.addLayout(apply_row)
+
+        v_split.addWidget(diag_box)
+        v_split.setStretchFactor(0, 3)
+        v_split.setStretchFactor(1, 2)
+        v_split.setSizes([520, 340])
+        rl.addWidget(v_split, 1)
+
+        self.lbl_result = QLabel("—")
+        self.lbl_result.setAlignment(Qt.AlignCenter)
+        self.lbl_result.setWordWrap(True)
+        self.lbl_result.setStyleSheet(
+            f"font-size:15px; font-weight:bold; color:#111;"
+            f" background:{PANEL_BG}; padding:10px;"
+            f" border:1px solid #BBBBBB; border-radius:6px;"
+        )
+        rl.addWidget(self.lbl_result)
+
+        splitter.addWidget(left_scroll)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([240, 900])
+        root.addWidget(splitter)
+
+    # ── 資料 ─────────────────────────────────────────────────────
+    def _feature_matrix(self):
+        active = [p for p in self.points if p["active"] and p.get(self.target, 0) > 0]
+        if len(active) < 3:
+            return None, None
+        X = np.array([[p[m] for m in METRICS] for p in active], dtype=float)
+        y = np.array([p[self.target] for p in active], dtype=float)
+        return X, y
+
+    # ── 設定檔（保留的模型）──────────────────────────────────────
+    def _load_kept(self):
+        self._kept_name = None
+        try:
+            if MODEL_CONFIG_PATH.exists():
+                cfg = json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
+                entry = cfg.get(self.target)
+                if entry:
+                    self._kept_name = entry.get("model")
+        except Exception:
+            self._kept_name = None
+        if hasattr(self, "lbl_kept"):
+            self._refresh_kept_label()
+
+    def _refresh_kept_label(self):
+        if self._kept_name:
+            self.lbl_kept.setText(f"目前保留（{self.target.upper()}）：{self._kept_name}")
+        else:
+            self.lbl_kept.setText("尚未保留任何模型")
+
+    def _keep_selected(self):
+        name = self.combo_keep.currentText()
+        if not name:
+            return
+        res = next((r for r in self._results if r["name"] == name), None)
+        try:
+            cfg = {}
+            if MODEL_CONFIG_PATH.exists():
+                cfg = json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg[self.target] = {
+                "model": name,
+                "backend": self.engine.backend,
+                "r2": (res["r2"] if res else None),
+                "rmse": (res["rmse"] if res else None),
+                "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            MODEL_CONFIG_PATH.write_text(
+                json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            self._kept_name = name
+            self._refresh_kept_label()
+            QMessageBox.information(
+                self, "完成",
+                f"已保留模型「{name}」作為 {self.target.upper()} 的分析模型。\n"
+                f"設定已寫入：\n{MODEL_CONFIG_PATH}"
+            )
+            self._redraw()
+        except Exception as e:
+            QMessageBox.warning(self, "錯誤", f"儲存失敗：{e}")
+
+    def _on_keep_combo_changed(self, _text):
+        # 切換要預覽的模型時，重畫下方的「預測 vs 實際」
+        if self._results:
+            self._redraw()
+
+    # ── 評估 ─────────────────────────────────────────────────────
+    def _evaluate(self):
+        if not self.engine.available:
+            self._results = []
+            self._show_message("未偵測到 Orange 或 scikit-learn，無法執行模型比較。\n"
+                               "請執行：pip install Orange3  或  pip install scikit-learn")
+            return
+        X, y = self._feature_matrix()
+        if X is None:
+            self._results = []
+            self._show_message(f"使用中且 {self.target.upper()} > 0 的資料點不足（至少需 3 筆）。")
+            return
+        names = [nm for nm, cb in self.model_checks.items() if cb.isChecked()]
+        if not names:
+            self._results = []
+            self._show_message("請至少勾選一個要比較的模型。")
+            return
+        try:
+            self._results = self.engine.evaluate(X, y, names, self.spin_k.value())
+        except Exception as e:
+            self._results = []
+            self._show_message(f"模型評估發生錯誤：\n{e}")
+            return
+
+        # 更新「保留模型」下拉選單（預設選最佳，或已保留的）
+        self.combo_keep.blockSignals(True)
+        self.combo_keep.clear()
+        self.combo_keep.addItems([r["name"] for r in self._results])
+        default_name = self._kept_name or (self._results[0]["name"] if self._results else "")
+        idx = self.combo_keep.findText(default_name)
+        if idx >= 0:
+            self.combo_keep.setCurrentIndex(idx)
+        self.combo_keep.blockSignals(False)
+        self._redraw()
+
+    def _show_message(self, msg):
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.set_facecolor(CH_BG)
+        self.figure.set_facecolor(CH_BG)
+        ax.axis("off")
+        ax.text(0.5, 0.5, msg, transform=ax.transAxes,
+                ha="center", va="center", color="#888", fontsize=12, wrap=True)
+        self.canvas.draw()
+        self.diag_figure.clear()
+        self.diag_figure.set_facecolor(CH_BG)
+        self.diag_canvas.draw()
+        self.lbl_diag.setText("—")
+        self.lbl_result.setText(msg.replace("\n", "  "))
+        self.lbl_result.setStyleSheet(
+            f"font-size:14px; font-weight:bold; color:#888;"
+            f" background:{PANEL_BG}; padding:10px;"
+            f" border:1px solid #BBBBBB; border-radius:6px;"
+        )
+
+    def _redraw(self):
+        if not self._results:
+            return
+        tgt = self.target.upper()
+        best = self._results[0]
+        sel_name = self.combo_keep.currentText() or best["name"]
+
+        self.figure.clear()
+        self.figure.set_facecolor(CH_BG)
+        gs = self.figure.add_gridspec(
+            2, 1, hspace=0.45, left=0.30, right=0.96, top=0.93, bottom=0.10
+        )
+        ax_bar = self.figure.add_subplot(gs[0, 0])
+        ax_fit = self.figure.add_subplot(gs[1, 0])
+
+        # ── 上：R² 排名長條圖 ──
+        names = [r["name"] for r in self._results]
+        r2s = [r["r2"] if not math.isnan(r["r2"]) else 0.0 for r in self._results]
+        ypos = np.arange(len(names))[::-1]   # 最佳在最上
+        colors = ["#117733" if r is best else "#1144BB" for r in self._results]
+        ax_bar.barh(ypos, r2s, color=colors, alpha=0.85, zorder=3)
+        ax_bar.set_yticks(ypos)
+        ax_bar.set_yticklabels(names, fontsize=9, color=CH_LABEL)
+        ax_bar.set_facecolor(CH_BG)
+        ax_bar.tick_params(colors=CH_TICK, labelsize=9)
+        for sp in ax_bar.spines.values():
+            sp.set_edgecolor(CH_SPINE)
+        ax_bar.grid(axis="x", color=CH_GRID, linewidth=0.6, linestyle="--")
+        ax_bar.set_xlabel("交叉驗證 R²（越高越相關）", color=CH_LABEL, fontsize=10)
+        ax_bar.set_title(f"模型比較 — {tgt}  ({self.engine.backend})",
+                         color=CH_TITLE, fontsize=12, pad=8)
+        for yp, r in zip(ypos, self._results):
+            rv = r["r2"]
+            txt = f"{rv:.3f}" if not math.isnan(rv) else "N/A"
+            ax_bar.annotate(txt, xy=(max(rv, 0.0), yp), xytext=(4, 0),
+                            textcoords="offset points", va="center",
+                            fontsize=8, color="#333")
+
+        # ── 下：選定模型的「預測 vs 實際」──
+        X, y = self._feature_matrix()
+        try:
+            y_pred = self.engine.fit_predict(sel_name, X, y, X)
+        except Exception:
+            y_pred = None
+
+        ax_fit.set_facecolor(CH_BG)
+        ax_fit.tick_params(colors=CH_TICK, labelsize=9)
+        for sp in ax_fit.spines.values():
+            sp.set_edgecolor(CH_SPINE)
+        ax_fit.grid(color=CH_GRID, linewidth=0.6, linestyle="--")
+        ax_fit.set_xlabel(f"實際 {tgt}", color=CH_LABEL, fontsize=10)
+        ax_fit.set_ylabel(f"預測 {tgt}", color=CH_LABEL, fontsize=10)
+        kept_tag = "（已保留）" if sel_name == self._kept_name else ""
+        ax_fit.set_title(f"預測 vs 實際 — {sel_name}{kept_tag}",
+                         color=CH_TITLE, fontsize=11, pad=6)
+
+        if y_pred is not None:
+            lo = float(min(y.min(), y_pred.min()))
+            hi = float(max(y.max(), y_pred.max()))
+            ax_fit.plot([lo, hi], [lo, hi], color="#888", linestyle="--",
+                        linewidth=1.5, label="理想 (y=x)", zorder=2)
+            ax_fit.scatter(y, y_pred, c=y, cmap="plasma", s=70,
+                           edgecolors="#444", linewidths=0.8, zorder=5)
+            ax_fit.legend(facecolor="#FFFFFF", edgecolor="#AAAAAA",
+                          labelcolor="#333333", fontsize=9)
+
+        self.canvas.draw()
+
+        # ── 結果標籤 ──
+        rv = best["r2"]
+        if math.isnan(rv):
+            c, verdict = "#CC2222", "無法計算"
+        elif rv >= 0.85:
+            c, verdict = "#117733", "高度相關"
+        elif rv >= 0.50:
+            c, verdict = "#AA7700", "中度相關"
+        else:
+            c, verdict = "#CC2222", "相關性低"
+        kept_txt = f"｜目前保留：{self._kept_name}" if self._kept_name else "｜尚未保留"
+        self.lbl_result.setText(
+            f"最相關模型：{best['name']}　R²={rv:.4f}　RMSE={best['rmse']:.2f}　【{verdict}】{kept_txt}"
+        )
+        self.lbl_result.setStyleSheet(
+            f"font-size:16px; font-weight:bold; color:{c};"
+            f" background:{PANEL_BG}; padding:10px;"
+            f" border:2px solid {c}; border-radius:6px;"
+        )
+
+        # ── 模型診斷：選定模型的特徵重要度 / 係數 ──
+        self._redraw_diagnostics(sel_name)
+
+    def _redraw_diagnostics(self, model_name):
+        """畫出選定（或保留）模型的各指標貢獻：重要度 / 係數 / 排列重要度。"""
+        self.diag_figure.clear()
+        self.diag_figure.set_facecolor(CH_BG)
+        ax = self.diag_figure.add_subplot(111)
+        self.diag_figure.subplots_adjust(left=0.16, right=0.97, top=0.86, bottom=0.20)
+        ax.set_facecolor(CH_BG)
+        ax.tick_params(colors=CH_TICK, labelsize=9)
+        for sp in ax.spines.values():
+            sp.set_edgecolor(CH_SPINE)
+
+        X, y = self._feature_matrix()
+        if X is None:
+            ax.axis("off")
+            self.diag_canvas.draw()
+            self.lbl_diag.setText("資料不足，無法計算特徵重要度。")
+            return
+
+        try:
+            values, kind = self.engine.feature_importance(model_name, X, y)
+        except Exception as e:
+            ax.axis("off")
+            ax.text(0.5, 0.5, f"特徵重要度計算失敗：\n{e}",
+                    transform=ax.transAxes, ha="center", va="center",
+                    color="#CC2222", fontsize=10, wrap=True)
+            self.diag_canvas.draw()
+            self.lbl_diag.setText("特徵重要度計算失敗。")
+            return
+
+        kind_label = {
+            "coef":        "標準化係數（含正負，數值越大影響越強）",
+            "importance":  "內建特徵重要度（越大越重要）",
+            "permutation": "排列重要度：打亂該指標後誤差增加量（越大越重要）",
+        }.get(kind, kind)
+
+        # 依絕對值由大到小排序，最重要的放最上面
+        order = np.argsort(np.abs(values))          # 由小到大 → barh 由下往上即最大在上
+        sorted_metrics = [METRICS[i] for i in order]
+        sorted_vals = values[order]
+        colors = [METRIC_COLORS[m] for m in sorted_metrics]
+
+        ypos = np.arange(len(sorted_metrics))
+        ax.barh(ypos, sorted_vals, color=colors, alpha=0.9, zorder=3)
+        ax.set_yticks(ypos)
+        ax.set_yticklabels(sorted_metrics, fontsize=9, color=CH_LABEL)
+        ax.grid(axis="x", color=CH_GRID, linewidth=0.6, linestyle="--")
+        ax.set_xlabel(kind_label, color=CH_LABEL, fontsize=9)
+        ax.set_title(f"特徵貢獻 — {model_name}",
+                     color=CH_TITLE, fontsize=11, pad=6)
+        if kind == "coef":
+            ax.axvline(0, color="#777", linewidth=0.9, zorder=2)
+        for yp, v in zip(ypos, sorted_vals):
+            ax.annotate(f"{v:+.3f}" if kind == "coef" else f"{v:.3f}",
+                        xy=(v, yp),
+                        xytext=(4 if v >= 0 else -4, 0),
+                        textcoords="offset points",
+                        va="center", ha="left" if v >= 0 else "right",
+                        fontsize=8, color="#333")
+
+        self.diag_canvas.draw()
+
+        # 文字摘要：最具影響力的前 3 個指標
+        top = [sorted_metrics[-(i + 1)] for i in range(min(3, len(sorted_metrics)))]
+        self.lbl_diag.setText(
+            f"方法：{kind_label}　｜　最具影響力指標：{ '、'.join(top) }"
+        )
+
+    def _apply_to_comprehensive(self):
+        """串接流程：取目前選定模型診斷出的前 N 名指標 → 推導權重 → 廣播套用。"""
+        if not self._results:
+            QMessageBox.information(self, "提示", "請先評估模型，才能套用權重。")
+            return
+        sel_name = self.combo_keep.currentText() or self._results[0]["name"]
+        X, y = self._feature_matrix()
+        if X is None:
+            QMessageBox.information(self, "提示", "使用中資料點不足，無法推導權重。")
+            return
+        try:
+            values, kind = self.engine.feature_importance(sel_name, X, y)
+        except Exception as e:
+            QMessageBox.warning(self, "錯誤", f"特徵重要度計算失敗：{e}")
+            return
+
+        absvals = np.abs(np.asarray(values, dtype=float))
+        n = min(self.spin_topn.value(), len(METRICS))
+        top_idx = np.argsort(absvals)[::-1][:n]
+        total = float(absvals[top_idx].sum())
+        if total <= 1e-12:
+            QMessageBox.warning(self, "錯誤", "重要度全為 0，無法推導權重。")
+            return
+
+        weights = {m: 0.0 for m in METRICS}
+        for i in top_idx:
+            weights[METRICS[i]] = float(absvals[i] / total)
+        top_names = [METRICS[i] for i in top_idx]
+
+        kind_txt = {"coef": "係數", "importance": "重要度",
+                    "permutation": "排列重要度"}.get(kind, kind)
+        note = (f"來源模型：{sel_name}（{kind_txt}）　前 {n} 名指標："
+                f"{ '、'.join(top_names) }")
+        self.weights_suggested.emit(weights, note)
+
+
 # ─────────────────────────── 主視窗 ──────────────────────────────
 class CurveEditorWindow(QMainWindow):
     def __init__(self, points):
         super().__init__()
         self.setWindowTitle("WBC 標準曲線編輯器")
-        self.resize(1500, 900)
+        # 視窗最小尺寸 + 不超過螢幕可用範圍（修正 Mac 上放大／高 DPI 後看不到整頁的問題）
+        self.setMinimumSize(900, 600)
+        avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1500, avail.width()), min(900, avail.height()))
         self.setStyleSheet(f"background:{DARK_BG}; color:#E0E0E0;")
 
         self.points               = points
@@ -1748,9 +2540,19 @@ class CurveEditorWindow(QMainWindow):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(8)
 
+        # 三大面板放進可拖曳縮放的 QSplitter（左／中／右皆可手動調寬）
+        self._main_splitter = QSplitter(Qt.Horizontal)
+        self._main_splitter.setChildrenCollapsible(False)
+        self._main_splitter.setHandleWidth(6)
+        self._main_splitter.setStyleSheet(
+            "QSplitter::handle { background:#CCCCCC; }"
+            " QSplitter::handle:hover { background:#378ADD; }"
+        )
+        root.addWidget(self._main_splitter)
+
         # ── 左側面板 ──────────────────────────────────────────────
         left = QFrame()
-        left.setFixedWidth(175)
+        left.setMinimumWidth(160)
         left.setStyleSheet(
             f"QFrame {{ background:{PANEL_BG}; border:1px solid #333; border-radius:6px; }}"
         )
@@ -1867,7 +2669,13 @@ class CurveEditorWindow(QMainWindow):
         ll.addWidget(btn_report)
         ll.addWidget(btn_export)
 
-        root.addWidget(left)
+        # 左面板放進捲動區：在 Mac 上放大或縮放時，按鈕不會被切掉而看不到
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setWidget(left)
+        left_scroll.setMinimumWidth(170)
+        left_scroll.setStyleSheet("QScrollArea { border:none; background:transparent; }")
+        self._main_splitter.addWidget(left_scroll)
 
         # ── 中間：Tab（個別指標 / 綜合預測）────────────────────────
         self.center_tabs = QTabWidget()
@@ -1920,11 +2728,19 @@ class CurveEditorWindow(QMainWindow):
         self.corr_widget = CorrelationWidget(self.points)
         self.center_tabs.addTab(self.corr_widget, "📊  相關性總覽")
 
-        root.addWidget(self.center_tabs, 1)
+        # Tab 5 — 模型選擇（Orange / scikit-learn）
+        self.model_widget = ModelSelectionWidget(self.points)
+        self.center_tabs.addTab(self.model_widget, "🤖  模型選擇")
+
+        # 模型診斷 → 推導權重 → 套用到綜合預測 → 切到綜合預測分頁
+        self.model_widget.weights_suggested.connect(self._on_model_weights_suggested)
+
+        self.center_tabs.setMinimumWidth(420)
+        self._main_splitter.addWidget(self.center_tabs)
 
         # ── 右側：表格 ────────────────────────────────────────────
         right = QFrame()
-        right.setFixedWidth(450)
+        right.setMinimumWidth(340)
         right.setStyleSheet(
             f"QFrame {{ background:{PANEL_BG}; border:1px solid #333; border-radius:6px; }}"
         )
@@ -1987,7 +2803,19 @@ class CurveEditorWindow(QMainWindow):
         thumb_row.addWidget(self.lbl_thumb_info, 1)
         rl.addLayout(thumb_row)
 
-        root.addWidget(right)
+        # 右面板放進捲動區，避免放大後表格／縮圖被視窗邊界裁掉
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setWidget(right)
+        right_scroll.setMinimumWidth(350)
+        right_scroll.setStyleSheet("QScrollArea { border:none; background:transparent; }")
+        self._main_splitter.addWidget(right_scroll)
+
+        # 初始三欄寬度與伸縮係數（中間吃掉多餘空間）
+        self._main_splitter.setStretchFactor(0, 0)
+        self._main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.setStretchFactor(2, 0)
+        self._main_splitter.setSizes([180, 870, 450])
 
     # ─────────────────────── 鍵盤事件攔截 ───────────────────────
     def eventFilter(self, source, event):
@@ -2062,6 +2890,7 @@ class CurveEditorWindow(QMainWindow):
         self.comp_widget.update_points(self.points)
         self.pca_widget.update_points(self.points)
         self.corr_widget.update_points(self.points)
+        self.model_widget.update_points(self.points)
 
     # ─────────────────────── 圖表 ────────────────────────────────
     def _draw_chart(self):
@@ -2383,6 +3212,24 @@ class CurveEditorWindow(QMainWindow):
         tbl.blockSignals(False)
 
     # ─────────────────────── 按鈕動作 ────────────────────────────
+    def _on_model_weights_suggested(self, weights: dict, note: str):
+        """套用模型診斷推導的權重到綜合預測，切換分頁並回報新的相關性。"""
+        self.comp_widget.apply_weights(weights)
+        # 切到「綜合預測」分頁
+        idx = self.center_tabs.indexOf(self.comp_widget)
+        if idx >= 0:
+            self.center_tabs.setCurrentIndex(idx)
+        r2 = self.comp_widget.last_r2_text()
+        kept = [m for m, w in weights.items() if w > 0]
+        QMessageBox.information(
+            self, "已套用權重",
+            f"{note}\n\n已套用至「綜合預測」權重（其餘指標歸 0）。\n"
+            f"目前分析目標：{self._current_target.upper()}\n"
+            f"新的綜合預測相關性 R² = {r2}\n\n"
+            f"可在「綜合預測」分頁查看最佳相關性的預測曲線，"
+            f"用此曲線即可由量測值推估 {self._current_target.upper()}。"
+        )
+
     def _select_target(self, target: str):
         self._current_target = target
         self._btn_wbc.setChecked(target == "wbc")
@@ -2391,6 +3238,7 @@ class CurveEditorWindow(QMainWindow):
         self.comp_widget.update_target(target)
         self.pca_widget.update_target(target)
         self.corr_widget.update_target(target)
+        self.model_widget.update_target(target)
         self._refresh()
 
     def _select_metric(self, metric: str):
