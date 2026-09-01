@@ -52,9 +52,10 @@ except ImportError:
 class CameraThread(QThread):
     frame_ready = pyqtSignal(np.ndarray, dict)
 
-    def __init__(self, cam_obj, parent=None):
+    def __init__(self, cam_obj, parent=None, station_id=None):
         super().__init__(parent)
         self.cam = cam_obj
+        self.station_id = station_id
         self.running = True
         self.target_fps = 30
 
@@ -68,6 +69,11 @@ class CameraThread(QThread):
 
         self.output_w = None
         self.output_h = None
+
+        # 曝光/白平衡屬性的快取（見 run() 內的說明）
+        self._prop_read_ts = 0.0
+        self._exp_val = 0.0
+        self._wb_val = 0.0
 
     def set_output_size(self, w, h):
         self.output_w = w
@@ -87,7 +93,8 @@ class CameraThread(QThread):
         self.target_fps = fps
 
     def run(self):
-        logging.info("開始取像迴圈 (CameraThread)")
+        tag = f"[Station {self.station_id}] " if self.station_id is not None else ""
+        logging.info(f"{tag}開始取像迴圈 (CameraThread)")
         fail_count = 0
 
         while self.running:
@@ -97,7 +104,7 @@ class CameraThread(QThread):
             if not ret or frame_bgr is None:
                 fail_count += 1
                 if fail_count % 30 == 1:
-                    logging.error(f"讀取影像失敗 (累積 {fail_count} 次)")
+                    logging.error(f"{tag}讀取影像失敗 (累積 {fail_count} 次)")
                 time.sleep(0.03)
                 continue
 
@@ -148,8 +155,16 @@ class CameraThread(QThread):
                 s_mean = (float(np.mean(frame_hls[:, :, 2])) / 255.0) * 100.0
 
             h_disp, w_disp = proc_bgr.shape[:2]
-            exp_val = self.cam.get(cv2.CAP_PROP_EXPOSURE)
-            wb_val  = self.cam.get(cv2.CAP_PROP_WB_TEMPERATURE)
+
+            # 曝光/白平衡只用來顯示，但 MSMF 的屬性讀取很慢而且會和主執行緒的
+            # cam.set()（按「設置」時）搶同一把相機鎖，每幀都讀會讓按鈕卡住，
+            # 因此改成每秒讀一次、其餘時間沿用上次的值。
+            if t0 - self._prop_read_ts >= 1.0:
+                self._exp_val = self.cam.get(cv2.CAP_PROP_EXPOSURE)
+                self._wb_val  = self.cam.get(cv2.CAP_PROP_WB_TEMPERATURE)
+                self._prop_read_ts = t0
+            exp_val = self._exp_val
+            wb_val  = self._wb_val
 
             out_frame = proc_bgr
             if self.output_w and self.output_h:
@@ -319,9 +334,46 @@ class ROIDrawLabel(QLabel):
             painter.drawRect(QRect(self.start_pt, self.end_pt).normalized())
 
 
+# ─────────────────────  圖表重繪節流  ───────────────────────────
+
+class ThrottledRedrawMixin:
+    """把高頻的 matplotlib 重繪合併成固定頻率，並在分頁隱藏時完全不畫。
+
+    matplotlib 的 canvas.draw_idle() 只是設旗標就返回，真正的 Agg 算圖是稍後
+    在主執行緒的事件迴圈裡做的（單張圖約 40~50ms），所以每一幀都呼叫的話，
+    3 站 × 多張圖會把主執行緒吃滿，按鈕要等好幾秒才有反應。
+    改成資料照常更新、但重繪最多每 REDRAW_INTERVAL_MS 一次。
+    """
+
+    REDRAW_INTERVAL_MS = 250
+
+    def _init_redraw_throttle(self):
+        self._redraw_pending = False
+        self._redraw_timer = QTimer(self)
+        self._redraw_timer.timeout.connect(self._flush_redraw)
+        self._redraw_timer.start(self.REDRAW_INTERVAL_MS)
+
+    def set_redraw_interval(self, ms: int):
+        """同時有多張圖並排顯示時（例如 NTU 總覽），可放慢重繪頻率。"""
+        self._redraw_timer.setInterval(ms)
+
+    def request_redraw(self):
+        """標記「圖需要重畫」，實際重畫交給節流計時器。"""
+        self._redraw_pending = True
+
+    def _flush_redraw(self):
+        if not self._redraw_pending:
+            return
+        # 分頁沒被選到時不必算圖；等切回來時計時器會自動補畫。
+        if not self.canvas.isVisible():
+            return
+        self._redraw_pending = False
+        self.canvas.draw_idle()
+
+
 # ─────────────────────  ChartPage  ─────────────────────────────
 
-class ChartPage(QWidget):
+class ChartPage(ThrottledRedrawMixin, QWidget):
     """即時折線圖頁面，同時顯示 Intensity / H / S / L 四條線。"""
 
     SERIES = {
@@ -407,6 +459,7 @@ class ChartPage(QWidget):
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setStyleSheet("background:#121212;")
         layout.addWidget(self.canvas, 1)
+        self._init_redraw_throttle()
 
     def _init_chart(self):
         self.figure.clear()
@@ -483,12 +536,12 @@ class ChartPage(QWidget):
 
         total = max(len(list(self._data["Intensity"])), 1)
         ax.set_xlim(0, max(min(n, total) - 1, 1))
-        self.canvas.draw_idle()
+        self.request_redraw()
 
 
 # ─────────────────────  NTUCurvePage  ─────────────────────────
 
-class NTUCurvePage(QWidget):
+class NTUCurvePage(ThrottledRedrawMixin, QWidget):
     """單一指標的 NTU 標準曲線比對頁面"""
 
     METRICS = ["Intensity", "Luminance", "R", "G", "B", "H", "S"]
@@ -554,6 +607,7 @@ class NTUCurvePage(QWidget):
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setStyleSheet("background:#121212;")
         self.canvas.setMinimumHeight(280)
+        self._init_redraw_throttle()
         root.addWidget(self.canvas, 3)
 
         overall_bar = QHBoxLayout()
@@ -677,7 +731,7 @@ class NTUCurvePage(QWidget):
         self._ann.set_position((plot_x + (xlim[1] - xlim[0]) * 0.02, meas + (ylim[1] - ylim[0]) * 0.03))
         self._ann.set_text(f"量測值: {meas:.2f}\n{ntu_lbl}")
         self._ann.get_bbox_patch().set_edgecolor(dot_c)
-        self.canvas.draw_idle()
+        self.request_redraw()
 
         icon = "🟢" if plot_x <= 10 else ("🟡" if plot_x <= 100 else "🔴")
         self.lbl_overall.setText(f"{icon}  {ntu_lbl}  ｜  量測值: {meas:.2f}")
@@ -685,7 +739,7 @@ class NTUCurvePage(QWidget):
 
 # ─────────────────────  ComprehensiveAnalysisPage  ─────────────────────────
 
-class ComprehensiveAnalysisPage(QWidget):
+class ComprehensiveAnalysisPage(ThrottledRedrawMixin, QWidget):
     """
     綜合預測分析頁面
     結合 Intensity, Luminance, R, G, B, H, S 的自訂權重，進行正規化預測
@@ -761,6 +815,7 @@ class ComprehensiveAnalysisPage(QWidget):
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setStyleSheet("background:#121212;")
         right_layout.addWidget(self.canvas, 1)
+        self._init_redraw_throttle()
 
         self.lbl_pred_result = QLabel("等待綜合預測中...")
         self.lbl_pred_result.setAlignment(Qt.AlignCenter)
@@ -875,7 +930,7 @@ class ComprehensiveAnalysisPage(QWidget):
         self._dot.set_data([est_ntu], [live_score])
         self._vline.set_xdata([est_ntu])
         self._hline.set_ydata([live_score])
-        self.canvas.draw_idle()
+        self.request_redraw()
 
         if est_ntu <= 10: severity, c = "正常", "#00DC00"
         elif est_ntu <= 100: severity, c = "偏高", "#FFFF00"
@@ -884,19 +939,46 @@ class ComprehensiveAnalysisPage(QWidget):
         self.lbl_pred_result.setText(f"當前綜合分數: {live_score:.1f}  ➤  預測 WBC: {est_ntu:.1f} 【{severity}】")
         self.lbl_pred_result.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {c}; background-color: #1A1A1A; padding: 12px; border: 2px solid {c}; border-radius: 8px;")
 
-# ─────────────────────  MainApp  ──────────────────────────────
+# ─────────────────────  CameraStationWidget（單一偵測站）───────
 
-class SingleCamAnalysisApp(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("USB Camera Analysis - 電腦版相機分析")
-        self.resize(1300, 850)
+class CameraStationWidget(QWidget):
+    """一個獨立的相機偵測站：連線／ROI／即時統計／NTU比對／綜合預測／記錄。
+    由 MainWindow 建立 3 個實例（station_id=1/2/3），彼此完全獨立。"""
+
+    # class-level（跨站共用）：記錄目前哪些相機裝置編號已被某一站連線佔用，
+    # 讓其他站掃描/自動連線時直接跳過，避免對已被獨佔的裝置重複開啟造成
+    # DirectShow 底層不穩定（曾實測導致其他站讀取影像持續失敗）。
+    _claimed_indices: set = set()
+
+    # class-level（跨站共用）：掃描結果快取。3 站各自 auto_connect() 時若都
+    # 重新探測全部裝置編號，等於同一組開啟/讀取/釋放的動作在啟動時被重複
+    # 做了 3 次——實測發現這種頻繁開關 MSMF 攝影機的行為會伴隨系統執行緒數
+    # 持續飆高（曾觀察到高達 90 個），懷疑是 MSMF 內部非同步管線的執行緒
+    # 沒有隨著每次開關正確回收。啟動時的自動掃描改成只做一次、3 站共用結果；
+    # 使用者手動按「掃描相機」時才強制重新探測（例如剛插上新相機的情況）。
+    _scan_cache: Optional[list] = None
+
+    def __init__(self, station_id: int, parent=None):
+        super().__init__(parent)
+        self.station_id = station_id
         self.setStyleSheet("background-color: #121212; color: #E0E0E0;")
 
         self.cam           = None
+        self._connected_idx = None  # 目前連線的實體裝置編號（用於跨站佔用登記）
         self.is_streaming  = False
         self.stream_thread = None
         self._last_frame_time = 0.0
+        # 由 MainWindow 於建立「NTU 總覽」分頁後接上：讓本站的即時量測同步
+        # 推播到總覽頁對應的 NTUCurvePage，讓使用者不用切分頁就能同時看 3 站。
+        self._overview_ntu_page = None
+
+        # ── 效能診斷（暫時加入，用於排查多站同時運作時介面延遲的問題）──
+        # 每隔約 2 秒把本站 update_ui() 的實際呼叫頻率與平均/最長耗時印到
+        # 終端機，方便判斷卡頓是不是圖表重繪佔用主執行緒造成的。
+        self._perf_call_count = 0
+        self._perf_total_ms   = 0.0
+        self._perf_max_ms     = 0.0
+        self._perf_last_report = time.time()
         self.roi_applied   = False
         self.excl_applied  = False
         self.excl_x = 0; self.excl_y = 0
@@ -915,13 +997,25 @@ class SingleCamAnalysisApp(QMainWindow):
         self._latest_frame   = None
         self._save_dir       = ""  # 自訂儲存路徑
 
+        # 錄製 session 狀態（原本只在 _start_recording() 才第一次賦值，
+        # 這裡先初始化避免潛在的 AttributeError）
+        self._session_dir    = None
+        self._summary_path   = None
+        self._shot_count     = 0
+        self._start_time     = None
+        self._sums           = {}
+        self._valid_counts   = {}
+
         self._setup_ui()
-        self.timer_hw = QTimer(self)
-        self.timer_hw.timeout.connect(self.update_hw_stats)
-        self.timer_hw.start(1000)
-        
+
         QTimer.singleShot(100, self.load_config)
-        QTimer.singleShot(200, self.auto_connect)
+        # 3 站的自動連線刻意錯開時間，避免同時以裝置編號開啟多台相機時
+        # DirectShow 底層互相干擾（實測會導致部分站讀取影像持續失敗）。
+        QTimer.singleShot(300 + (self.station_id - 1) * 1500, self.auto_connect)
+
+    def _config_path(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             f"default_station{self.station_id}.json")
 
     def _setup_ui(self):
         self.tab_widget = QTabWidget()
@@ -937,7 +1031,9 @@ class SingleCamAnalysisApp(QMainWindow):
             }
             QTabBar::tab:hover { color: #CCC; background: #252525; }
         """)
-        self.setCentralWidget(self.tab_widget)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.addWidget(self.tab_widget)
 
         main_page   = QWidget()
         main_layout = QHBoxLayout(main_page)
@@ -1000,7 +1096,7 @@ class SingleCamAnalysisApp(QMainWindow):
         row = QHBoxLayout()
         self.combo_cams = QComboBox()
         self.btn_scan = QPushButton("掃描相機")
-        self.btn_scan.clicked.connect(self.scan_cameras)
+        self.btn_scan.clicked.connect(self._on_scan_button_clicked)
         row.addWidget(self.combo_cams, 1)
         row.addWidget(self.btn_scan)
 
@@ -1054,8 +1150,6 @@ class SingleCamAnalysisApp(QMainWindow):
         self.lbl_wb  = lbl("WB: --")
         self.lbl_res = lbl("解析度: --")
         self.lbl_fps = lbl("FPS: --")
-        self.lbl_cpu = lbl("CPU: --%")
-        self.lbl_ram = lbl("RAM: --%")
         self.lbl_roi_mode = lbl("分析模式: 全圖")
         self.lbl_roi_mode.setStyleSheet("color: #90CAF9;")
         self.lbl_ntu_status = lbl("NTU 比對: (未啟用)")
@@ -1065,7 +1159,7 @@ class SingleCamAnalysisApp(QMainWindow):
             self.lbl_r, self.lbl_h, self.lbl_g, self.lbl_s, self.lbl_b, self.lbl_l,
             self.lbl_intensity, None, self.lbl_exposure, self.lbl_wb,
             self.lbl_res, None, self.lbl_roi_mode, None,
-            self.lbl_ntu_status, None, self.lbl_fps, None, self.lbl_cpu, self.lbl_ram,
+            self.lbl_ntu_status, None, self.lbl_fps, None,
         ]
         row = 1
         for i in range(0, len(widgets), 2):
@@ -1094,9 +1188,9 @@ class SingleCamAnalysisApp(QMainWindow):
             lay.addLayout(h)
             return sp
 
-        self.spin_exposure = row_spin("曝光 (-15~0):", -15, 0, 1, -6, self.set_exposure)
+        self.spin_exposure = row_spin("曝光 (-15~0):", -15, 0, 1, -4, self.set_exposure)
         self.spin_wb       = row_spin("白平衡 (K):",  2000, 10000, 100, 4600, self.set_white_balance)
-        self.spin_fps      = row_spin("目標 FPS:",    1, 120, 1, 30, self.set_fps)
+        self.spin_fps      = row_spin("目標 FPS:",    1, 120, 1, 5, self.set_fps)
         
         ntu_lay = QHBoxLayout()
         ntu_lay.addWidget(QLabel("NTU 比對標準:"))
@@ -1104,7 +1198,13 @@ class SingleCamAnalysisApp(QMainWindow):
         self.combo_ntu.addItems(["不比對", "0", "20", "50", "100", "200"])
         ntu_lay.addWidget(self.combo_ntu, 1)
         lay.addLayout(ntu_lay)
-        
+
+        # 診斷用：暫停分析運算（NTU曲線/綜合預測/總覽的圖表重繪），
+        # 只保留取像＋畫面顯示，用來排查卡頓是「取像」還是「運算」造成的。
+        self.chk_pause_analysis = QCheckBox("⏸ 暫停分析運算（只保留取像+畫面顯示，排查卡頓用）")
+        self.chk_pause_analysis.setStyleSheet("color: #FFA726;")
+        lay.addWidget(self.chk_pause_analysis)
+
         self.btn_save_config = QPushButton("💾 參數保留")
         self.btn_save_config.setStyleSheet("background-color: #378ADD; color: white; font-weight: bold; padding: 6px;")
         self.btn_save_config.clicked.connect(self.manual_save_config)
@@ -1257,27 +1357,58 @@ class SingleCamAnalysisApp(QMainWindow):
         if self.excl_applied: parts.append("Exclude ROI")
         self.lbl_roi_mode.setText("分析模式: " + ("、".join(parts) if parts else "全圖"))
 
-    def scan_cameras(self):
+    def _on_scan_button_clicked(self, checked=False):
+        """使用者手動點「掃描相機」：一定強制重新探測（例如剛插上新相機）。"""
+        self.scan_cameras(force_rescan=True)
+
+    def scan_cameras(self, force_rescan: bool = False):
         if self.cam and self.cam.isOpened():
             QMessageBox.warning(self, "錯誤", "相機使用中，請先中斷連線再掃描。")
             return
+
+        if not force_rescan and CameraStationWidget._scan_cache is not None:
+            # 沿用其他站已經探測過的結果，避免 3 站啟動時各自重複開關
+            # MSMF 攝影機（實測頻繁開關會伴隨系統執行緒數持續飆高）。
+            self._populate_combo_from_cache()
+            return
+
         self.btn_scan.setEnabled(False)
         self.btn_scan.setText("掃描中...")
         QApplication.processEvents()
 
-        self.combo_cams.clear()
-        found = False
+        found_indices = []
         for i in range(5):
-            cap = cv2.VideoCapture(i, cv2.CAP_DSHOW) if sys.platform == 'win32' else cv2.VideoCapture(i)
+            # 已被其他站佔用的裝置編號直接跳過，不再重複開啟探測——對已被
+            # 獨佔的裝置重複用編號開啟，實測會讓底層不穩定，連帶影響其他
+            # 站的讀取。
+            if i in CameraStationWidget._claimed_indices and i != self._connected_idx:
+                continue
+            # 改用 MSMF backend：DSHOW 用編號開多台相機時有已知的不可靠問題
+            # （OpenCV 官方警告「can't be used to capture by index」），實測會
+            # 導致多站連到同一台實體相機、畫面完全同步重複。MSMF 對「用編號
+            # 開多台」的支援明顯較可靠。
+            cap = cv2.VideoCapture(i, cv2.CAP_MSMF) if sys.platform == 'win32' else cv2.VideoCapture(i)
             if cap.isOpened():
                 ret, _ = cap.read()
                 if ret:
-                    self.combo_cams.addItem(f"USB Camera [{i}]")
-                    found = True
+                    found_indices.append(i)
                 cap.release()
-        if not found: self.combo_cams.addItem("未找到相機")
+
+        CameraStationWidget._scan_cache = found_indices
+        self._populate_combo_from_cache()
         self.btn_scan.setText("掃描相機")
         self.btn_scan.setEnabled(True)
+
+    def _populate_combo_from_cache(self):
+        cached = CameraStationWidget._scan_cache or []
+        self.combo_cams.clear()
+        # 快取裡已被其他站佔用的編號同樣要跳過（自己目前連的那個除外）。
+        usable = [i for i in cached
+                  if i not in CameraStationWidget._claimed_indices or i == self._connected_idx]
+        for i in usable:
+            self.combo_cams.addItem(f"USB Camera [{i}]")
+        if not usable:
+            self.combo_cams.addItem("未找到相機")
 
     def open_hw_settings(self):
         if self.cam and self.cam.isOpened():
@@ -1287,6 +1418,9 @@ class SingleCamAnalysisApp(QMainWindow):
         if self.cam is not None and self.cam.isOpened():
             if self.is_streaming: self.toggle_stream()
             self.cam.release(); self.cam = None
+            if self._connected_idx is not None:
+                CameraStationWidget._claimed_indices.discard(self._connected_idx)
+                self._connected_idx = None
             self.btn_open.setText("連線選定相機")
             self.btn_start.setEnabled(False)
             self.btn_hw_settings.setEnabled(False)
@@ -1306,15 +1440,56 @@ class SingleCamAnalysisApp(QMainWindow):
         m = re.search(r'\[(\d+)\]', txt)
         if not m: return
         idx = int(m.group(1))
-        self.cam = (cv2.VideoCapture(idx, cv2.CAP_DSHOW) if sys.platform == 'win32' else cv2.VideoCapture(idx))
-        
-        if not self.cam.isOpened():
-            QMessageBox.warning(self, "錯誤", "無法打開相機"); return
 
+        if idx in CameraStationWidget._claimed_indices:
+            QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已被其他站台連線中，請改選其他相機。")
+            return
+
+        # 改用 MSMF backend（理由同 scan_cameras）。
+        self.cam = (cv2.VideoCapture(idx, cv2.CAP_MSMF) if sys.platform == 'win32' else cv2.VideoCapture(idx))
+
+        if not self.cam.isOpened():
+            QMessageBox.warning(self, "錯誤", "無法打開相機")
+            self.cam = None
+            return
+
+        # 先切成手動曝光/白平衡（跟原本單站版本順序一致）——部分攝影機驅動
+        # 若在「自動曝光/白平衡還開著」時就先讀好幾張畫面，之後才切手動模式，
+        # 切換當下的色彩/曝光會劇烈跳動（實測甚至出現負片般的畫面），
+        # 所以務必先設定好手動模式，再進行下面的讀取驗證。
+        # 注意：CAP_PROP_AUTO_EXPOSURE 手動模式的數值在 DSHOW 底下是慣用的
+        # 0.25，換成 MSMF backend 後改用較通用的 0（許多驅動下 0=手動、1=自動）。
         self.cam.set(cv2.CAP_PROP_AUTO_WB, 0)
-        if sys.platform == 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+        if sys.platform == 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0)
         else: self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
         self.cam.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+
+        # 開啟成功不代表真的能讀到畫面（DirectShow/MSMF 有時仍會回報已開啟但
+        # 實際讀取持續失敗）——實際嘗試讀幾張，確認真的能拿到影格再算成功。
+        # 這段迴圈在主執行緒上跑，途中持續 processEvents() 讓視窗保持回應，
+        # 並顯示連線中狀態，避免使用者感覺整個程式卡住。
+        self.btn_open.setEnabled(False)
+        self.btn_open.setText("連線中...")
+        QApplication.processEvents()
+        read_ok = False
+        for _ in range(10):
+            ret, _frame = self.cam.read()
+            if ret:
+                read_ok = True
+                break
+            QApplication.processEvents()
+            time.sleep(0.1)
+            QApplication.processEvents()
+        self.btn_open.setEnabled(True)
+        if not read_ok:
+            self.btn_open.setText("連線選定相機")
+            QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已開啟但無法讀取畫面，請確認相機未被其他程式占用後重新掃描。")
+            self.cam.release()
+            self.cam = None
+            return
+
+        self._connected_idx = idx
+        CameraStationWidget._claimed_indices.add(idx)
 
         cw, ch = int(self.cam.get(cv2.CAP_PROP_FRAME_WIDTH)), int(self.cam.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self._native_w, self._native_h = cw, ch
@@ -1332,12 +1507,18 @@ class SingleCamAnalysisApp(QMainWindow):
         self.combo_res.setEnabled(True)
         self.btn_apply_res.setEnabled(True)
 
-        exp_val = self.cam.get(cv2.CAP_PROP_EXPOSURE)
-        if exp_val and -15 <= exp_val <= 0: self.spin_exposure.setValue(int(exp_val))
-        wb_val = self.cam.get(cv2.CAP_PROP_WB_TEMPERATURE)
-        if wb_val and wb_val > 0: self.spin_wb.setValue(int(wb_val))
-        fps_val = self.cam.get(cv2.CAP_PROP_FPS)
-        if fps_val and fps_val > 0: self.spin_fps.setValue(int(fps_val))
+        # 把目前介面上的曝光/白平衡/FPS（載入自 default_station{N}.json，
+        # 或使用者手動調整過的值）實際套用到攝影機——原本這裡漏掉這一步，
+        # 導致載入的設定值從未真正送進攝影機。
+        self.set_exposure()
+        self.set_white_balance()
+        self.set_fps()
+
+        # 注意：這裡刻意不再「讀回攝影機目前數值來覆蓋介面」。實測發現
+        # 部分攝影機驅動（尤其 MSMF backend）的 CAP_PROP_EXPOSURE / WB /
+        # FPS 讀回功能不可靠，即使剛才的 set() 已經正確套用（畫面表現
+        # 正常），get() 回傳的卻還是舊的/預設值，反而會誤導使用者以為
+        # 設定沒生效。介面上顯示的就是剛剛實際送出去的值，不再被讀回覆蓋。
 
         self.btn_start.setEnabled(True)
         self.btn_hw_settings.setEnabled(True)
@@ -1347,7 +1528,7 @@ class SingleCamAnalysisApp(QMainWindow):
 
     def toggle_stream(self):
         if not self.is_streaming:
-            self.stream_thread = CameraThread(self.cam)
+            self.stream_thread = CameraThread(self.cam, station_id=self.station_id)
             if self.roi_applied:
                 self.stream_thread.set_roi(self.spin_roi_x.value(), self.spin_roi_y.value(), self.spin_roi_w.value(), self.spin_roi_h.value(), True)
             if self.excl_applied:
@@ -1364,11 +1545,19 @@ class SingleCamAnalysisApp(QMainWindow):
             self.is_streaming = False
 
     def auto_connect(self):
+        """各站優先自動連線到對應的相機編號（站台1→優先裝置0、站台2→優先裝置1、
+        站台3→優先裝置2），避免多站搶同一台相機。找不到對應編號時該站保持
+        未連線，由使用者手動從下拉選單挑選。"""
         self.scan_cameras()
-        if self.combo_cams.count() > 0 and "未找到" not in self.combo_cams.currentText():
-            self.combo_cams.setCurrentIndex(0)
-            self.open_camera()
-            if self.cam is not None and self.cam.isOpened() and not self.is_streaming: self.toggle_stream()
+        preferred_idx = self.station_id - 1
+        target_text = f"[{preferred_idx}]"
+        for i in range(self.combo_cams.count()):
+            if target_text in self.combo_cams.itemText(i):
+                self.combo_cams.setCurrentIndex(i)
+                self.open_camera()
+                if self.cam is not None and self.cam.isOpened() and not self.is_streaming:
+                    self.toggle_stream()
+                break
 
     def apply_resolution(self):
         if not self.cam or not self.cam.isOpened(): return
@@ -1381,14 +1570,17 @@ class SingleCamAnalysisApp(QMainWindow):
         if target_w == self._native_w and target_h == self._native_h: self._output_w, self._output_h = None, None
         else: self._output_w, self._output_h = target_w, target_h
 
-        self.spin_roi_w.setValue(target_w)
-        self.spin_roi_h.setValue(target_h)
+        # 注意：spin_roi_w/h 代表的是「攝影機原生畫面」座標系底下的 ROI 大小
+        # （CameraThread 的裁切一律套用在原生解析度的畫面上，輸出解析度只是
+        # 裁切完之後才做的縮放），不應該被輸出解析度覆蓋——否則 ROI 大小會
+        # 變成用「輸出解析度」的數值去裁切「原生解析度」的畫面，兩個座標系
+        # 對不上，導致畫面整個跑掉或只剩一小塊。這裡故意不動 spin_roi_w/h。
 
         if was_streaming: self.toggle_stream()
 
     def set_exposure(self):
         if self.cam:
-            if sys.platform == 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+            if sys.platform == 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0)
             else: self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
             self.cam.set(cv2.CAP_PROP_EXPOSURE, float(self.spin_exposure.value()))
 
@@ -1421,14 +1613,15 @@ class SingleCamAnalysisApp(QMainWindow):
 
     def _start_recording(self):
         prefix = self.edit_filename.text().strip() or "measurement"
-        # 使用自訂路徑或預設路徑
+        # 使用自訂路徑或預設路徑；無論何者都再包一層站台子資料夾，
+        # 確保多站同時錄製時（即使指到同一個自訂路徑、同樣的檔名前綴）也不會互相覆蓋
         if self._save_dir and os.path.isdir(self._save_dir):
             result_root = self._save_dir
         else:
             result_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         basename = f"{prefix}_{ts}"
-        self._session_dir = os.path.join(result_root, basename)
+        self._session_dir = os.path.join(result_root, f"station{self.station_id}", basename)
         os.makedirs(self._session_dir, exist_ok=True)
         csv_filename = os.path.join(self._session_dir, f"{basename}.csv")
         
@@ -1536,21 +1729,28 @@ class SingleCamAnalysisApp(QMainWindow):
         return "▓" * filled + "░" * (width - filled)
 
     def update_ui(self, bgr_img: np.ndarray, stats: dict):
+        _perf_t0 = time.perf_counter()  # 效能診斷：本次 update_ui 起始時間
         h_img, w_img = bgr_img.shape[:2]
         self._latest_frame = bgr_img.copy()
 
         ntu_val_str = self.combo_ntu.currentText()
-        if ntu_val_str.isdigit():
-            ntu_val = int(ntu_val_str)
+        ntu_val = int(ntu_val_str) if ntu_val_str.isdigit() else None
+        analysis_paused = self.chk_pause_analysis.isChecked()
+
+        if ntu_val is not None:
             self.lbl_ntu_status.setText(f"NTU 比對: {ntu_val}")
             self.lbl_ntu_status.setStyleSheet("color: #FFFF00; font-weight: bold; font-size: 13px; padding: 3px;")
-            self.ntu_curve_page.update_measurement(ntu_val, stats)
         else:
             self.lbl_ntu_status.setText("NTU 比對: (未啟用)")
             self.lbl_ntu_status.setStyleSheet("color: #90CAF9; font-weight: bold; font-size: 13px; padding: 3px;")
-            self.ntu_curve_page.update_measurement(None, stats)
 
-        self.comp_analysis_page.update_measurement(stats)
+        # 暫停分析運算時，略過會觸發圖表重繪的呼叫（NTU曲線/總覽/綜合預測），
+        # 但取像、畫面顯示、即時數值標籤都照常運作，用來排查卡頓來源。
+        if not analysis_paused:
+            self.ntu_curve_page.update_measurement(ntu_val, stats)
+            if self._overview_ntu_page is not None:
+                self._overview_ntu_page.update_measurement(ntu_val, stats)
+            self.comp_analysis_page.update_measurement(stats)
 
         hex_color = "#{:02X}{:02X}{:02X}".format(int(stats['R']), int(stats['G']), int(stats['B']))
         self.lbl_main.setText(f"當前平均顏色: {hex_color}")
@@ -1589,24 +1789,38 @@ class SingleCamAnalysisApp(QMainWindow):
         pix = QPixmap.fromImage(qimg).scaled(cr.width(), cr.height(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
         self.image_label.setPixmapContext(pix, w, h)
 
-    def update_hw_stats(self):
-        try:
-            self.lbl_cpu.setText(f"CPU: {psutil.cpu_percent():.1f}%")
-            self.lbl_ram.setText(f"RAM: {psutil.virtual_memory().percent:.1f}%")
-        except Exception: pass
+        # ── 效能診斷收尾：累積本次耗時，每約 2 秒印一次統計到終端機 ──
+        elapsed_ms = (time.perf_counter() - _perf_t0) * 1000.0
+        self._perf_call_count += 1
+        self._perf_total_ms += elapsed_ms
+        if elapsed_ms > self._perf_max_ms: self._perf_max_ms = elapsed_ms
+        now_perf = time.time()
+        if now_perf - self._perf_last_report >= 2.0:
+            span = now_perf - self._perf_last_report
+            avg_ms = self._perf_total_ms / self._perf_call_count if self._perf_call_count else 0.0
+            rate = self._perf_call_count / span if span > 0 else 0.0
+            print(f"[PERF][Station {self.station_id}] update_ui: "
+                  f"{rate:.1f} 次/秒  平均耗時 {avg_ms:.1f}ms  最長 {self._perf_max_ms:.1f}ms")
+            self._perf_call_count = 0
+            self._perf_total_ms = 0.0
+            self._perf_max_ms = 0.0
+            self._perf_last_report = now_perf
 
-    def closeEvent(self, event):
+    def shutdown_station(self):
+        """由 MainWindow.closeEvent 呼叫，關閉整個視窗時逐站清理。"""
         if self._recording: self._stop_recording()
         if self.is_streaming and self.stream_thread: self.stream_thread.stop()
         if self.cam: self.cam.release()
-        event.accept()
+        if self._connected_idx is not None:
+            CameraStationWidget._claimed_indices.discard(self._connected_idx)
+            self._connected_idx = None
 
     def manual_save_config(self):
         self.save_config()
         QMessageBox.information(self, "成功", "目前的參數與【權重設定】已保留，下次開啟將會自動載回。")
 
     def load_config(self):
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "default.json")
+        config_path = self._config_path()
         if not os.path.exists(config_path): return
         try:
             with open(config_path, "r", encoding="utf-8") as f: conf = json.load(f)
@@ -1652,7 +1866,7 @@ class SingleCamAnalysisApp(QMainWindow):
         except Exception as e: logging.warning(f"載入設定檔失敗: {e}")
 
     def save_config(self):
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "default.json")
+        config_path = self._config_path()
         conf = {
             "exposure": self.spin_exposure.value(),
             "wb":       self.spin_wb.value(),
@@ -1678,11 +1892,138 @@ class SingleCamAnalysisApp(QMainWindow):
                 json.dump(conf, f, indent=4, ensure_ascii=False)
         except Exception: pass
 
+
+# ─────────────────────  NTUOverviewWidget（3站NTU曲線總覽）─────
+
+class NTUOverviewWidget(QWidget):
+    """並排顯示 3 個站台各自的 NTU 標準曲線 + 即時量測點，不用切分頁
+    就能同時比較 3 站。內部直接各自建立一份全新的 NTUCurvePage
+    （NTUCurvePage 本身完全不用改，MainWindow 會把各站的即時資料
+    同步推播進來，跟站台自己分頁裡的那份互不影響、各自獨立）。"""
+
+    def __init__(self, station_count: int, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet("background-color: #121212; color: #E0E0E0;")
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+
+        hint = QLabel("同時檢視 3 站的 NTU 標準曲線與即時量測點（唯讀，資料與各站分頁同步）")
+        hint.setStyleSheet("color: #90CAF9; font-size: 13px; padding: 4px;")
+        outer.addWidget(hint)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: none; }")
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setSpacing(8)
+
+        self.station_pages = []
+        for i in range(1, station_count + 1):
+            box = self._grp(f"站台 {i}")
+            box_layout = QVBoxLayout(box)
+            page = NTUCurvePage()
+            # 總覽頁 3 張圖同時可見，重繪放慢一點以免佔滿主執行緒
+            page.set_redraw_interval(500)
+            box_layout.addWidget(page)
+            row_layout.addWidget(box, 1)
+            self.station_pages.append(page)
+
+        scroll.setWidget(row_widget)
+        outer.addWidget(scroll, 1)
+
+    def _grp(self, title):
+        g = QGroupBox(title)
+        g.setStyleSheet(
+            "QGroupBox { border: 1px solid #444; margin-top: 15px; font-weight: bold; font-size: 15px; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; color: #90CAF9; }"
+        )
+        return g
+
+
+# ─────────────────────  MainWindow（3 站台頂層視窗）─────────────
+
+class MainWindow(QMainWindow):
+    """頂層視窗：3 個獨立的 CameraStationWidget 分頁 + NTU 總覽分頁 + 共用的 CPU/RAM 狀態列。"""
+
+    STATION_COUNT = 3
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("USB Camera Analysis - 電腦版相機分析（3 站）")
+        self.resize(1360, 900)
+
+        self.tab_widget = QTabWidget()
+        self.tab_widget.setStyleSheet("""
+            QTabBar::tab {
+                background: #1E1E1E; color: #AAA;
+                padding: 8px 24px; border: none; font-size: 14px; font-weight: bold;
+            }
+            QTabBar::tab:selected { color: #FFFFFF; background: #121212; border-bottom: 2px solid #378ADD; }
+            QTabBar::tab:hover { color: #CCC; background: #252525; }
+        """)
+        self.setCentralWidget(self.tab_widget)
+
+        self.stations = []
+        for i in range(1, self.STATION_COUNT + 1):
+            station = CameraStationWidget(station_id=i)
+            self.tab_widget.addTab(station, f"站台 {i}")
+            self.stations.append(station)
+
+        # ── NTU 總覽分頁：並排顯示 3 站各自的 NTU 曲線，接上各站的即時資料 ──
+        self.ntu_overview = NTUOverviewWidget(self.STATION_COUNT)
+        self.tab_widget.addTab(self.ntu_overview, "📊 NTU 總覽（3站同步）")
+        for i, station in enumerate(self.stations):
+            station._overview_ntu_page = self.ntu_overview.station_pages[i]
+
+        # ── 共用 CPU/RAM 狀態列（避免 3 站各自重複讀取） ──
+        self.lbl_cpu = QLabel("CPU: --%")
+        self.lbl_ram = QLabel("RAM: --%")
+        for lbl in (self.lbl_cpu, self.lbl_ram):
+            lbl.setStyleSheet("color: #90CAF9; font-size: 12px; padding: 0 10px;")
+        self.statusBar().addPermanentWidget(self.lbl_cpu)
+        self.statusBar().addPermanentWidget(self.lbl_ram)
+        self.statusBar().setStyleSheet("background-color: #1A1A1A; color: #90CAF9;")
+
+        self.timer_hw = QTimer(self)
+        self.timer_hw.timeout.connect(self.update_hw_stats)
+        self.timer_hw.start(1000)
+
+    def update_hw_stats(self):
+        try:
+            cpu = psutil.cpu_percent()
+            ram = psutil.virtual_memory().percent
+            self.lbl_cpu.setText(f"CPU: {cpu:.1f}%")
+            self.lbl_ram.setText(f"RAM: {ram:.1f}%")
+
+            # 效能診斷：每 2 秒印一次整體 CPU/RAM/執行緒數到終端機，
+            # 搭配各站的 [PERF] 訊息一起排查多站同時運作時的延遲問題。
+            self._hw_tick = getattr(self, "_hw_tick", 0) + 1
+            if self._hw_tick % 2 == 0:
+                try:
+                    proc = psutil.Process(os.getpid())
+                    n_threads_os = proc.num_threads()
+                except Exception:
+                    n_threads_os = -1
+                import threading
+                n_threads_py = threading.active_count()
+                print(f"[PERF][MainWindow] CPU {cpu:.1f}%  RAM {ram:.1f}%  "
+                      f"系統執行緒數 {n_threads_os}（Python執行緒數 {n_threads_py}）")
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        for station in self.stations:
+            station.shutdown_station()
+        event.accept()
+
+
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     font = app.font()
     font.setPointSize(11)
     app.setFont(font)
-    window = SingleCamAnalysisApp()
+    window = MainWindow()
     window.show()
     sys.exit(app.exec_())

@@ -1,0 +1,32 @@
+{
+    "exposure": -4,
+    "wb": 4600,
+    "fps": 5,
+    "ntu_std": "不比對",
+    "filename_prefix": "200NTU",
+    "screenshot_enabled": true,
+    "save_dir": "",
+    "comp_weights": {
+        "Intensity": 0.3,
+        "G": 0.15,
+        "B": 0.2,
+        "Luminance": 0.2,
+        "R": 0.05,
+        "H": 0.05,
+        "S": 0.05
+    },
+    "roi_include": {
+        "x": 0,
+        "y": 0,
+        "w": 640,
+        "h": 480,
+        "applied": false
+    },
+    "roi_exclude": {
+        "x": 191,
+        "y": 140,
+        "w": 266,
+        "h": 246,
+        "applied": false
+    }
+}
