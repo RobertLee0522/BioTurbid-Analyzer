@@ -945,6 +945,11 @@ class CameraStationWidget(QWidget):
     """一個獨立的相機偵測站：連線／ROI／即時統計／NTU比對／綜合預測／記錄。
     由 MainWindow 建立 3 個實例（station_id=1/2/3），彼此完全獨立。"""
 
+    # 相機連線狀態變化通知（station_id, 狀態文字）。給啟動器（launcher.py）
+    # 的載入畫面訂閱用，讓「載入相機」這段實際耗時也能顯示在載入 UI 上，
+    # 而不是使用者看著一個已經關閉進度條的視窗發呆等相機連上。
+    camera_status_changed = pyqtSignal(int, str)
+
     # class-level（跨站共用）：記錄目前哪些相機裝置編號已被某一站連線佔用，
     # 讓其他站掃描/自動連線時直接跳過，避免對已被獨佔的裝置重複開啟造成
     # DirectShow 底層不穩定（曾實測導致其他站讀取影像持續失敗）。
@@ -1414,7 +1419,13 @@ class CameraStationWidget(QWidget):
         if self.cam and self.cam.isOpened():
             self.cam.set(cv2.CAP_PROP_SETTINGS, 1)
 
-    def open_camera(self):
+    def open_camera(self, silent=False):
+        """silent=True 供 auto_connect() 自動連線流程使用：失敗時絕不彈出
+        QMessageBox——那是模態視窗，啟動當下沒有人會去按「確定」，一旦跳出
+        就會把整個單執行緒的 Qt App 卡死，其他站也會跟著動不了。自動流程
+        失敗時只更新 image_label 文字與 camera_status_changed 訊號，讓使用者
+        自己從下拉選單手動選相機（原本的設計意圖就是如此，只是舊版沒把
+        這個路徑跟手動按鈕觸發的路徑分開）。"""
         if self.cam is not None and self.cam.isOpened():
             if self.is_streaming: self.toggle_stream()
             self.cam.release(); self.cam = None
@@ -1442,14 +1453,16 @@ class CameraStationWidget(QWidget):
         idx = int(m.group(1))
 
         if idx in CameraStationWidget._claimed_indices:
-            QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已被其他站台連線中，請改選其他相機。")
+            if not silent:
+                QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已被其他站台連線中，請改選其他相機。")
             return
 
         # 改用 MSMF backend（理由同 scan_cameras）。
         self.cam = (cv2.VideoCapture(idx, cv2.CAP_MSMF) if sys.platform == 'win32' else cv2.VideoCapture(idx))
 
         if not self.cam.isOpened():
-            QMessageBox.warning(self, "錯誤", "無法打開相機")
+            if not silent:
+                QMessageBox.warning(self, "錯誤", "無法打開相機")
             self.cam = None
             return
 
@@ -1483,7 +1496,8 @@ class CameraStationWidget(QWidget):
         self.btn_open.setEnabled(True)
         if not read_ok:
             self.btn_open.setText("連線選定相機")
-            QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已開啟但無法讀取畫面，請確認相機未被其他程式占用後重新掃描。")
+            if not silent:
+                QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已開啟但無法讀取畫面，請確認相機未被其他程式占用後重新掃描。")
             self.cam.release()
             self.cam = None
             return
@@ -1525,6 +1539,7 @@ class CameraStationWidget(QWidget):
         self.btn_scan.setEnabled(False)
         self.combo_cams.setEnabled(False)
         self.btn_open.setText("中斷連線")
+        self.camera_status_changed.emit(self.station_id, "已連線")
 
     def toggle_stream(self):
         if not self.is_streaming:
@@ -1547,17 +1562,38 @@ class CameraStationWidget(QWidget):
     def auto_connect(self):
         """各站優先自動連線到對應的相機編號（站台1→優先裝置0、站台2→優先裝置1、
         站台3→優先裝置2），避免多站搶同一台相機。找不到對應編號時該站保持
-        未連線，由使用者手動從下拉選單挑選。"""
+        未連線，由使用者手動從下拉選單挑選。
+
+        全程不彈出對話框（見 open_camera(silent=True) 的說明），只透過
+        camera_status_changed 訊號與 image_label 文字回報進度，讓啟動器
+        的載入畫面、以及畫面本身都看得到「正在連相機」這段實際耗時，
+        不會像之前那樣載入動畫結束後畫面卻莫名其妙又空等一段時間。"""
+        self.image_label.setText("掃描相機中…")
+        self.camera_status_changed.emit(self.station_id, "掃描相機中…")
         self.scan_cameras()
+        # 掃描剛結束就馬上重開同一顆相機，實測部分 UVC 相機/驅動來不及釋放
+        # 會導致讀取持續失敗——尤其是觸發這次掃描的站（通常也是最先自動
+        # 連線的站1），它要連的編號剛好也在掃描範圍內，兩次開關幾乎沒有
+        # 間隔。這裡刻意讓出一小段冷卻時間再繼續連線。
+        QTimer.singleShot(600, self._auto_connect_open)
+
+    def _auto_connect_open(self):
         preferred_idx = self.station_id - 1
         target_text = f"[{preferred_idx}]"
+        self.camera_status_changed.emit(self.station_id, "連接相機中…")
         for i in range(self.combo_cams.count()):
             if target_text in self.combo_cams.itemText(i):
                 self.combo_cams.setCurrentIndex(i)
-                self.open_camera()
-                if self.cam is not None and self.cam.isOpened() and not self.is_streaming:
-                    self.toggle_stream()
-                break
+                self.open_camera(silent=True)
+                if self.cam is not None and self.cam.isOpened():
+                    if not self.is_streaming:
+                        self.toggle_stream()
+                else:
+                    self.image_label.setText(f"裝置 [{preferred_idx}] 自動連線失敗，請手動選擇相機")
+                    self.camera_status_changed.emit(self.station_id, "自動連線失敗")
+                return
+        self.image_label.setText(f"未找到裝置 [{preferred_idx}]，請手動選擇相機")
+        self.camera_status_changed.emit(self.station_id, "未找到相機")
 
     def apply_resolution(self):
         if not self.cam or not self.cam.isOpened(): return
