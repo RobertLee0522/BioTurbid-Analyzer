@@ -13,6 +13,8 @@ BioTurbid Analyzer 啟動器
 """
 import os
 import sys
+import logging
+import traceback
 
 # 確保工作目錄為本檔案所在目錄，讓 single_cam_analysis.py 內的相對路徑
 # （default.json、raw_points.json 等）能正確被讀到，不受捷徑啟動時的
@@ -21,6 +23,22 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(APP_DIR)
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+
+
+def _log_uncaught_exception(exc_type, exc_value, exc_tb):
+    """PyQt5 對「slot / 事件處理常式內未攔截的例外」預設只會印到 stderr，
+    某些情況下甚至會直接讓整個 App 中止且畫面上完全看不出發生什麼事
+    （尤其是用 pythonw.exe 啟動、沒有主控台可看 stderr 時）。這裡把它
+    也寫進 camera_debug.log，方便事後查證「為什麼整支程式自己關掉」。"""
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    try:
+        logging.critical(f"[launcher] 未攔截例外，App 即將結束:\n{text}")
+    except Exception:
+        pass
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _log_uncaught_exception
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QPixmap, QPainter, QColor, QFont, QLinearGradient, QIcon
@@ -132,6 +150,13 @@ class SplashScreen(QWidget):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
+    # 這是造成「整支程式跑一跑自己關掉」的關鍵之一：Qt 預設
+    # quitOnLastWindowClosed=True，會把「啟動畫面」這種 Qt.SplashScreen
+    # 類型的視窗也算進「視窗數」——一旦相機都連完、啟動畫面 close()，
+    # Qt 認定的可見視窗數量在某個時間點降到 0（即使主視窗其實還開著、
+    # 只是還沒被計入或時序上剛好交錯），就會自動觸發 app 結束。改成
+    # 手動控制：只有真正關閉主視窗時才結束整個 App。
+    app.setQuitOnLastWindowClosed(False)
     if os.path.exists(ICON_PATH):
         app.setWindowIcon(QIcon(ICON_PATH))
 
@@ -167,6 +192,11 @@ def main():
         module = state["module"]
         window = module.MainWindow()
         state["window"] = window
+        # 上面關掉了 quitOnLastWindowClosed，改成明確控制：真正關閉主視窗
+        # （使用者按右上角 X）時才結束整個 App。WA_DeleteOnClose 讓
+        # close() 觸發實際的 C++ 物件銷毀（destroyed 訊號），藉此收尾。
+        window.setAttribute(Qt.WA_DeleteOnClose)
+        window.destroyed.connect(app.quit)
         # 視窗本身這時就可以顯示了（建立 UI 不需要等相機連線）。相機連線
         # 是否成功不影響介面能不能開啟，兩者分開處理。
         window.show()
