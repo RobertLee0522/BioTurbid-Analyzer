@@ -98,17 +98,32 @@ class CameraThread(QThread):
         fail_count = 0
 
         while self.running:
-            t0 = time.time()
+            try:
+                ok = self._run_once(tag)
+            except Exception:
+                # 這個迴圈跑在背景執行緒，任何未攔截的例外都會讓「這個」
+                # QThread 直接中止（PyQt5 在某些版本下甚至會連整個 App 一起
+                # 中止，且不一定會印出可見的 traceback），導致某一站的畫面
+                # 無聲無息消失、或整支程式無故關閉。攔下來記錄，讓這一站
+                # 頂多這一幀讀取失敗，不會拖垮其他站或整個程式。
+                logging.error(f"{tag}取像迴圈發生未預期例外", exc_info=True)
+                ok = False
 
-            ret, frame_bgr = self.cam.read()
-            if not ret or frame_bgr is None:
+            if ok:
+                fail_count = 0
+            else:
                 fail_count += 1
                 if fail_count % 30 == 1:
                     logging.error(f"{tag}讀取影像失敗 (累積 {fail_count} 次)")
                 time.sleep(0.03)
-                continue
 
-            fail_count = 0
+    def _run_once(self, tag):
+            t0 = time.time()
+
+            ret, frame_bgr = self.cam.read()
+            if not ret or frame_bgr is None:
+                return False
+
             h_orig, w_orig = frame_bgr.shape[:2]
 
             if self.apply_roi_flag:
@@ -185,6 +200,7 @@ class CameraThread(QThread):
 
             elapsed = time.time() - t0
             time.sleep(max(1.0 / max(1, self.target_fps) - elapsed, 0.001))
+            return True
 
     def stop(self):
         self.running = False
@@ -945,6 +961,26 @@ class CameraStationWidget(QWidget):
     """一個獨立的相機偵測站：連線／ROI／即時統計／NTU比對／綜合預測／記錄。
     由 MainWindow 建立 3 個實例（station_id=1/2/3），彼此完全獨立。"""
 
+    # 相機連線狀態變化通知（station_id, 狀態文字）。給啟動器（launcher.py）
+    # 的載入畫面訂閱用，讓「載入相機」這段實際耗時也能顯示在載入 UI 上，
+    # 而不是使用者看著一個已經關閉進度條的視窗發呆等相機連上。
+    camera_status_changed = pyqtSignal(int, str)
+
+    # class-level（跨站共用）：是否有站正在自動連線流程（掃描/開關相機）中。
+    # 真正的根因在這裡——scan_cameras()/open_camera() 裡都會呼叫
+    # QApplication.processEvents() 保持畫面回應，但這會讓「其他站已經到期
+    # 的自動連線計時器」重入（re-entrant）插隊執行：於是 3 站的自動連線
+    # 實際上會互相疊在一起搶著開關同一批相機，而不是預期中的依序執行，
+    # 每次執行結果哪一站會失敗完全看時序運氣。用這把鎖把自動連線流程
+    # （掃描＋冷卻＋開啟）序列化：同一時間只允許一站在動相機，其餘站的
+    # 計時器就算被重入插隊也只會看到鎖已被佔用、稍後重試，不會真的去
+    # 動相機。
+    _auto_connect_busy: bool = False
+
+    # 等待其他站讓出 _auto_connect_busy 的重試上限（每次間隔 300ms，
+    # 約 30 秒）。有上限才不會在鎖卡住時變成永不停止的計時器迴圈。
+    _AUTO_CONNECT_MAX_RETRIES: int = 100
+
     # class-level（跨站共用）：記錄目前哪些相機裝置編號已被某一站連線佔用，
     # 讓其他站掃描/自動連線時直接跳過，避免對已被獨佔的裝置重複開啟造成
     # DirectShow 底層不穩定（曾實測導致其他站讀取影像持續失敗）。
@@ -1005,6 +1041,8 @@ class CameraStationWidget(QWidget):
         self._start_time     = None
         self._sums           = {}
         self._valid_counts   = {}
+
+        self._auto_connect_retries = 0
 
         self._setup_ui()
 
@@ -1376,6 +1414,7 @@ class CameraStationWidget(QWidget):
         self.btn_scan.setText("掃描中...")
         QApplication.processEvents()
 
+        logging.info(f"[Station {self.station_id}] scan_cameras() 開始 (force_rescan={force_rescan})")
         found_indices = []
         for i in range(5):
             # 已被其他站佔用的裝置編號直接跳過，不再重複開啟探測——對已被
@@ -1395,6 +1434,7 @@ class CameraStationWidget(QWidget):
                 cap.release()
 
         CameraStationWidget._scan_cache = found_indices
+        logging.info(f"[Station {self.station_id}] scan_cameras() 結束，找到裝置: {found_indices}")
         self._populate_combo_from_cache()
         self.btn_scan.setText("掃描相機")
         self.btn_scan.setEnabled(True)
@@ -1414,7 +1454,13 @@ class CameraStationWidget(QWidget):
         if self.cam and self.cam.isOpened():
             self.cam.set(cv2.CAP_PROP_SETTINGS, 1)
 
-    def open_camera(self):
+    def open_camera(self, silent=False):
+        """silent=True 供 auto_connect() 自動連線流程使用：失敗時絕不彈出
+        QMessageBox——那是模態視窗，啟動當下沒有人會去按「確定」，一旦跳出
+        就會把整個單執行緒的 Qt App 卡死，其他站也會跟著動不了。自動流程
+        失敗時只更新 image_label 文字與 camera_status_changed 訊號，讓使用者
+        自己從下拉選單手動選相機（原本的設計意圖就是如此，只是舊版沒把
+        這個路徑跟手動按鈕觸發的路徑分開）。"""
         if self.cam is not None and self.cam.isOpened():
             if self.is_streaming: self.toggle_stream()
             self.cam.release(); self.cam = None
@@ -1442,14 +1488,16 @@ class CameraStationWidget(QWidget):
         idx = int(m.group(1))
 
         if idx in CameraStationWidget._claimed_indices:
-            QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已被其他站台連線中，請改選其他相機。")
+            if not silent:
+                QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已被其他站台連線中，請改選其他相機。")
             return
 
         # 改用 MSMF backend（理由同 scan_cameras）。
         self.cam = (cv2.VideoCapture(idx, cv2.CAP_MSMF) if sys.platform == 'win32' else cv2.VideoCapture(idx))
 
         if not self.cam.isOpened():
-            QMessageBox.warning(self, "錯誤", "無法打開相機")
+            if not silent:
+                QMessageBox.warning(self, "錯誤", "無法打開相機")
             self.cam = None
             return
 
@@ -1483,7 +1531,8 @@ class CameraStationWidget(QWidget):
         self.btn_open.setEnabled(True)
         if not read_ok:
             self.btn_open.setText("連線選定相機")
-            QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已開啟但無法讀取畫面，請確認相機未被其他程式占用後重新掃描。")
+            if not silent:
+                QMessageBox.warning(self, "錯誤", f"裝置 [{idx}] 已開啟但無法讀取畫面，請確認相機未被其他程式占用後重新掃描。")
             self.cam.release()
             self.cam = None
             return
@@ -1525,6 +1574,7 @@ class CameraStationWidget(QWidget):
         self.btn_scan.setEnabled(False)
         self.combo_cams.setEnabled(False)
         self.btn_open.setText("中斷連線")
+        self.camera_status_changed.emit(self.station_id, "已連線")
 
     def toggle_stream(self):
         if not self.is_streaming:
@@ -1547,17 +1597,92 @@ class CameraStationWidget(QWidget):
     def auto_connect(self):
         """各站優先自動連線到對應的相機編號（站台1→優先裝置0、站台2→優先裝置1、
         站台3→優先裝置2），避免多站搶同一台相機。找不到對應編號時該站保持
-        未連線，由使用者手動從下拉選單挑選。"""
-        self.scan_cameras()
-        preferred_idx = self.station_id - 1
-        target_text = f"[{preferred_idx}]"
-        for i in range(self.combo_cams.count()):
-            if target_text in self.combo_cams.itemText(i):
-                self.combo_cams.setCurrentIndex(i)
-                self.open_camera()
-                if self.cam is not None and self.cam.isOpened() and not self.is_streaming:
-                    self.toggle_stream()
-                break
+        未連線，由使用者手動從下拉選單挑選。
+
+        全程不彈出對話框（見 open_camera(silent=True) 的說明），只透過
+        camera_status_changed 訊號與 image_label 文字回報進度，讓啟動器
+        的載入畫面、以及畫面本身都看得到「正在連相機」這段實際耗時，
+        不會像之前那樣載入動畫結束後畫面卻莫名其妙又空等一段時間。
+
+        另外，scan_cameras()/open_camera() 內都會呼叫
+        QApplication.processEvents() 保持畫面回應，這會讓「其他站已經到期
+        的 auto_connect 計時器」重入插隊執行——3 站的自動連線实際上會疊在
+        一起搶著開關同一批相機，而不是預期中的依序執行。用 _auto_connect_busy
+        把整段流程（掃描＋冷卻＋開啟）序列化，避免這種情況。"""
+        # 使用者可能在自動連線計時器到期前，就自己從下拉選單把這一站連好了
+        # （站2、站3 的計時器分別排在 1.8/3.3 秒後，被 _auto_connect_busy
+        # 擋住時還會更晚）。這種情況下不但沒必要再自動連一次，還會踩到
+        # scan_cameras() 開頭那個「相機使用中，請先中斷連線再掃描」的
+        # QMessageBox——那是模態視窗，在啟動當下跳出來就等於整個 App 卡死，
+        # 正是 open_camera(silent=True) 想避免的狀況。直接視為已完成。
+        if self.cam is not None and self.cam.isOpened():
+            logging.info(f"[Station {self.station_id}] auto_connect() 略過（已手動連線）")
+            self.camera_status_changed.emit(self.station_id, "已連線")
+            return
+
+        if CameraStationWidget._auto_connect_busy:
+            # 重試必須有上限：萬一鎖因為任何理由沒被放掉，沒有上限的
+            # singleShot 會變成一個永遠停不下來的計時器迴圈（而且這一站
+            # 永遠不會回報終局狀態，啟動器的載入畫面也只能靠逾時收場）。
+            self._auto_connect_retries += 1
+            if self._auto_connect_retries > self._AUTO_CONNECT_MAX_RETRIES:
+                logging.error(f"[Station {self.station_id}] auto_connect() 等待其他站逾時"
+                              f"（重試 {self._auto_connect_retries} 次），放棄自動連線")
+                self.image_label.setText("自動連線逾時，請手動選擇相機")
+                self.camera_status_changed.emit(self.station_id, "自動連線失敗")
+                return
+            logging.info(f"[Station {self.station_id}] auto_connect() 延後（其他站正在連線中）")
+            QTimer.singleShot(300, self.auto_connect)
+            return
+
+        CameraStationWidget._auto_connect_busy = True
+        try:
+            logging.info(f"[Station {self.station_id}] auto_connect() 開始")
+            self.image_label.setText("掃描相機中…")
+            self.camera_status_changed.emit(self.station_id, "掃描相機中…")
+            self.scan_cameras()
+            # 掃描剛結束就馬上重開同一顆相機，實測部分 UVC 相機/驅動來不及釋放
+            # 會導致讀取持續失敗——尤其是觸發這次掃描的站（通常也是最先自動
+            # 連線的站1），它要連的編號剛好也在掃描範圍內，兩次開關幾乎沒有
+            # 間隔。這裡刻意讓出一小段冷卻時間再繼續連線。
+            QTimer.singleShot(600, self._auto_connect_open)
+        except Exception:
+            # 鎖是在 _auto_connect_open() 的 finally 裡放掉的；只要在排程到
+            # 它之前丟出例外，那個 finally 就永遠不會執行，鎖也就永久卡住，
+            # 其他站會一路重試到上面的次數上限都連不上。這裡自己收尾。
+            logging.error(f"[Station {self.station_id}] auto_connect() 發生未預期例外", exc_info=True)
+            CameraStationWidget._auto_connect_busy = False
+            self.image_label.setText("自動連線失敗，請手動選擇相機")
+            self.camera_status_changed.emit(self.station_id, "自動連線失敗")
+
+    def _auto_connect_open(self):
+        try:
+            preferred_idx = self.station_id - 1
+            target_text = f"[{preferred_idx}]"
+            logging.info(f"[Station {self.station_id}] _auto_connect_open() 開始，目標裝置=[{preferred_idx}]，"
+                         f"目前選單內容={[self.combo_cams.itemText(i) for i in range(self.combo_cams.count())]}")
+            self.camera_status_changed.emit(self.station_id, "連接相機中…")
+            for i in range(self.combo_cams.count()):
+                if target_text in self.combo_cams.itemText(i):
+                    self.combo_cams.setCurrentIndex(i)
+                    self.open_camera(silent=True)
+                    if self.cam is not None and self.cam.isOpened():
+                        logging.info(f"[Station {self.station_id}] 自動連線成功，裝置=[{preferred_idx}]")
+                        if not self.is_streaming:
+                            self.toggle_stream()
+                    else:
+                        logging.warning(f"[Station {self.station_id}] 自動連線失敗，裝置=[{preferred_idx}]，"
+                                         f"cam={self.cam}")
+                        self.image_label.setText(f"裝置 [{preferred_idx}] 自動連線失敗，請手動選擇相機")
+                        self.camera_status_changed.emit(self.station_id, "自動連線失敗")
+                    return
+            logging.warning(f"[Station {self.station_id}] 選單內找不到裝置 [{preferred_idx}]")
+            self.image_label.setText(f"未找到裝置 [{preferred_idx}]，請手動選擇相機")
+            self.camera_status_changed.emit(self.station_id, "未找到相機")
+        finally:
+            # 不管成功、失敗、還是中途找不到裝置，都要把鎖放掉，讓下一站
+            # 的自動連線（可能因為搶不到鎖而正在重試中）可以繼續。
+            CameraStationWidget._auto_connect_busy = False
 
     def apply_resolution(self):
         if not self.cam or not self.cam.isOpened(): return
@@ -1790,6 +1915,13 @@ class CameraStationWidget(QWidget):
         self.image_label.setPixmapContext(pix, w, h)
 
         # ── 效能診斷收尾：累積本次耗時，每約 2 秒印一次統計到終端機 ──
+        # 注意：這個 print() 含中文字，用 pythonw.exe（桌面捷徑啟動、沒有
+        # 主控台）執行時 sys.stdout 是 None、用一般主控台執行時也可能因為
+        # 非 UTF-8 codepage 而丟 UnicodeEncodeError——之前這裡完全沒有防護，
+        # 導致每次觸發都例外，而且例外發生在下面重置計時器「之前」，
+        # 造成往後每一影格都會再炸一次、永遠卡在這個壞掉的狀態，最終拖垮
+        # 整個 Qt App（這正是「跑一陣子後整支程式自己關掉」的根因）。
+        # 印不出來就算了，但計時器一定要照樣重置。
         elapsed_ms = (time.perf_counter() - _perf_t0) * 1000.0
         self._perf_call_count += 1
         self._perf_total_ms += elapsed_ms
@@ -1799,8 +1931,11 @@ class CameraStationWidget(QWidget):
             span = now_perf - self._perf_last_report
             avg_ms = self._perf_total_ms / self._perf_call_count if self._perf_call_count else 0.0
             rate = self._perf_call_count / span if span > 0 else 0.0
-            print(f"[PERF][Station {self.station_id}] update_ui: "
-                  f"{rate:.1f} 次/秒  平均耗時 {avg_ms:.1f}ms  最長 {self._perf_max_ms:.1f}ms")
+            try:
+                print(f"[PERF][Station {self.station_id}] update_ui: "
+                      f"{rate:.1f} 次/秒  平均耗時 {avg_ms:.1f}ms  最長 {self._perf_max_ms:.1f}ms")
+            except Exception:
+                pass
             self._perf_call_count = 0
             self._perf_total_ms = 0.0
             self._perf_max_ms = 0.0
