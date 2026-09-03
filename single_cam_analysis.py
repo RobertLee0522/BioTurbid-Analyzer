@@ -977,6 +977,10 @@ class CameraStationWidget(QWidget):
     # 動相機。
     _auto_connect_busy: bool = False
 
+    # 等待其他站讓出 _auto_connect_busy 的重試上限（每次間隔 300ms，
+    # 約 30 秒）。有上限才不會在鎖卡住時變成永不停止的計時器迴圈。
+    _AUTO_CONNECT_MAX_RETRIES: int = 100
+
     # class-level（跨站共用）：記錄目前哪些相機裝置編號已被某一站連線佔用，
     # 讓其他站掃描/自動連線時直接跳過，避免對已被獨佔的裝置重複開啟造成
     # DirectShow 底層不穩定（曾實測導致其他站讀取影像持續失敗）。
@@ -1037,6 +1041,8 @@ class CameraStationWidget(QWidget):
         self._start_time     = None
         self._sums           = {}
         self._valid_counts   = {}
+
+        self._auto_connect_retries = 0
 
         self._setup_ui()
 
@@ -1603,20 +1609,51 @@ class CameraStationWidget(QWidget):
         的 auto_connect 計時器」重入插隊執行——3 站的自動連線实際上會疊在
         一起搶著開關同一批相機，而不是預期中的依序執行。用 _auto_connect_busy
         把整段流程（掃描＋冷卻＋開啟）序列化，避免這種情況。"""
+        # 使用者可能在自動連線計時器到期前，就自己從下拉選單把這一站連好了
+        # （站2、站3 的計時器分別排在 1.8/3.3 秒後，被 _auto_connect_busy
+        # 擋住時還會更晚）。這種情況下不但沒必要再自動連一次，還會踩到
+        # scan_cameras() 開頭那個「相機使用中，請先中斷連線再掃描」的
+        # QMessageBox——那是模態視窗，在啟動當下跳出來就等於整個 App 卡死，
+        # 正是 open_camera(silent=True) 想避免的狀況。直接視為已完成。
+        if self.cam is not None and self.cam.isOpened():
+            logging.info(f"[Station {self.station_id}] auto_connect() 略過（已手動連線）")
+            self.camera_status_changed.emit(self.station_id, "已連線")
+            return
+
         if CameraStationWidget._auto_connect_busy:
+            # 重試必須有上限：萬一鎖因為任何理由沒被放掉，沒有上限的
+            # singleShot 會變成一個永遠停不下來的計時器迴圈（而且這一站
+            # 永遠不會回報終局狀態，啟動器的載入畫面也只能靠逾時收場）。
+            self._auto_connect_retries += 1
+            if self._auto_connect_retries > self._AUTO_CONNECT_MAX_RETRIES:
+                logging.error(f"[Station {self.station_id}] auto_connect() 等待其他站逾時"
+                              f"（重試 {self._auto_connect_retries} 次），放棄自動連線")
+                self.image_label.setText("自動連線逾時，請手動選擇相機")
+                self.camera_status_changed.emit(self.station_id, "自動連線失敗")
+                return
             logging.info(f"[Station {self.station_id}] auto_connect() 延後（其他站正在連線中）")
             QTimer.singleShot(300, self.auto_connect)
             return
+
         CameraStationWidget._auto_connect_busy = True
-        logging.info(f"[Station {self.station_id}] auto_connect() 開始")
-        self.image_label.setText("掃描相機中…")
-        self.camera_status_changed.emit(self.station_id, "掃描相機中…")
-        self.scan_cameras()
-        # 掃描剛結束就馬上重開同一顆相機，實測部分 UVC 相機/驅動來不及釋放
-        # 會導致讀取持續失敗——尤其是觸發這次掃描的站（通常也是最先自動
-        # 連線的站1），它要連的編號剛好也在掃描範圍內，兩次開關幾乎沒有
-        # 間隔。這裡刻意讓出一小段冷卻時間再繼續連線。
-        QTimer.singleShot(600, self._auto_connect_open)
+        try:
+            logging.info(f"[Station {self.station_id}] auto_connect() 開始")
+            self.image_label.setText("掃描相機中…")
+            self.camera_status_changed.emit(self.station_id, "掃描相機中…")
+            self.scan_cameras()
+            # 掃描剛結束就馬上重開同一顆相機，實測部分 UVC 相機/驅動來不及釋放
+            # 會導致讀取持續失敗——尤其是觸發這次掃描的站（通常也是最先自動
+            # 連線的站1），它要連的編號剛好也在掃描範圍內，兩次開關幾乎沒有
+            # 間隔。這裡刻意讓出一小段冷卻時間再繼續連線。
+            QTimer.singleShot(600, self._auto_connect_open)
+        except Exception:
+            # 鎖是在 _auto_connect_open() 的 finally 裡放掉的；只要在排程到
+            # 它之前丟出例外，那個 finally 就永遠不會執行，鎖也就永久卡住，
+            # 其他站會一路重試到上面的次數上限都連不上。這裡自己收尾。
+            logging.error(f"[Station {self.station_id}] auto_connect() 發生未預期例外", exc_info=True)
+            CameraStationWidget._auto_connect_busy = False
+            self.image_label.setText("自動連線失敗，請手動選擇相機")
+            self.camera_status_changed.emit(self.station_id, "自動連線失敗")
 
     def _auto_connect_open(self):
         try:

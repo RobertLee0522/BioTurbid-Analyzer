@@ -42,7 +42,8 @@ sys.excepthook = _log_uncaught_exception
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QPixmap, QPainter, QColor, QFont, QLinearGradient, QIcon
-from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QProgressBar
+from PyQt5.QtWidgets import (QApplication, QWidget, QVBoxLayout, QLabel,
+                             QProgressBar, QMessageBox)
 
 APP_TITLE = "BioTurbid Analyzer"
 APP_SUBTITLE = "濁度分析與感染程度分級系統"
@@ -141,10 +142,17 @@ class SplashScreen(QWidget):
         painter.end()
         return pix
 
-    def set_progress(self, value, message):
+    def set_progress(self, value, message, process_events=True):
+        """process_events=False 供「從 camera_status_changed 訊號回來」的
+        路徑使用。那個訊號是 open_camera() 執行到一半同步發出的，若在這裡
+        再 processEvents() 就會在相機初始化中途開出巢狀事件迴圈，把排隊中
+        的使用者點擊（例如「中斷連線」）插進來釋放掉 self.cam，讓
+        open_camera() 後半段對著已釋放的相機繼續操作。那條路徑本來也不需要
+        自己 processEvents——scan_cameras()/open_camera() 內部已經有了。"""
         self.progress.setValue(value)
         self.status_label.setText(message)
-        QApplication.processEvents()
+        if process_events:
+            QApplication.processEvents()
 
 
 def main():
@@ -171,36 +179,62 @@ def main():
     # 用 singleShot 讓 splash 先畫出來，再進行後續（避免 import 卡住時畫面空白）
     state = {}
 
-    def step_import():
-        splash.set_progress(20, "載入影像處理模組（OpenCV）…")
-        import cv2  # noqa: F401
-        splash.set_progress(40, "載入圖表模組（matplotlib）…")
-        import matplotlib  # noqa: F401
-        splash.set_progress(60, "載入分析模組（NumPy / SciPy / scikit-learn）…")
-        import numpy, scipy  # noqa: F401
+    def fatal(stage, exc_text):
+        """啟動流程中的致命錯誤。PyQt5 對 slot（這裡就是 QTimer 回呼）內
+        未攔截的例外，是印完 traceback 後直接中止行程——用 pythonw.exe 從
+        桌面捷徑啟動時沒有主控台，使用者只會看到啟動畫面無聲消失，完全
+        不知道發生了什麼事（正是這個版本要根治的症狀）。這裡攔下來，寫進
+        log 並明確跳一個錯誤對話框，再結束。"""
         try:
-            import sklearn  # noqa: F401
-        except ImportError:
+            logging.critical(f"[launcher] {stage}失敗:\n{exc_text}")
+        except Exception:
             pass
-        splash.set_progress(80, "載入主程式…")
-        import single_cam_analysis
-        state["module"] = single_cam_analysis
-        QTimer.singleShot(50, step_build_window)
+        try:
+            splash.close()
+        except Exception:
+            pass
+        QMessageBox.critical(None, f"{APP_TITLE} 啟動失敗",
+                             f"{stage}時發生錯誤，程式無法啟動。\n"
+                             f"詳細訊息已寫入 camera_debug.log。\n\n"
+                             f"{exc_text[-1200:]}")
+        app.quit()
+
+    def step_import():
+        try:
+            splash.set_progress(20, "載入影像處理模組（OpenCV）…")
+            import cv2  # noqa: F401
+            splash.set_progress(40, "載入圖表模組（matplotlib）…")
+            import matplotlib  # noqa: F401
+            splash.set_progress(60, "載入分析模組（NumPy / SciPy / scikit-learn）…")
+            import numpy, scipy  # noqa: F401
+            try:
+                import sklearn  # noqa: F401
+            except ImportError:
+                pass
+            splash.set_progress(80, "載入主程式…")
+            import single_cam_analysis
+            state["module"] = single_cam_analysis
+            QTimer.singleShot(50, step_build_window)
+        except Exception:
+            fatal("載入模組", traceback.format_exc())
 
     def step_build_window():
-        splash.set_progress(90, "建立使用者介面…")
-        module = state["module"]
-        window = module.MainWindow()
-        state["window"] = window
-        # 上面關掉了 quitOnLastWindowClosed，改成明確控制：真正關閉主視窗
-        # （使用者按右上角 X）時才結束整個 App。WA_DeleteOnClose 讓
-        # close() 觸發實際的 C++ 物件銷毀（destroyed 訊號），藉此收尾。
-        window.setAttribute(Qt.WA_DeleteOnClose)
-        window.destroyed.connect(app.quit)
-        # 視窗本身這時就可以顯示了（建立 UI 不需要等相機連線）。相機連線
-        # 是否成功不影響介面能不能開啟，兩者分開處理。
-        window.show()
-        QTimer.singleShot(50, step_wait_cameras)
+        try:
+            splash.set_progress(90, "建立使用者介面…")
+            module = state["module"]
+            window = module.MainWindow()
+            state["window"] = window
+            # 上面關掉了 quitOnLastWindowClosed，改成明確控制：真正關閉主視窗
+            # （使用者按右上角 X）時才結束整個 App。WA_DeleteOnClose 讓
+            # close() 觸發實際的 C++ 物件銷毀（destroyed 訊號），藉此收尾。
+            window.setAttribute(Qt.WA_DeleteOnClose)
+            window.destroyed.connect(app.quit)
+            # 視窗本身這時就可以顯示了（建立 UI 不需要等相機連線）。相機連線
+            # 是否成功不影響介面能不能開啟，兩者分開處理。
+            window.show()
+            QTimer.singleShot(50, step_wait_cameras)
+        except Exception:
+            fatal("建立使用者介面", traceback.format_exc())
 
     # 相機連線完成/失敗的判定文字，來自 CameraStationWidget.auto_connect()
     # 送出的 camera_status_changed 訊號。
@@ -222,7 +256,9 @@ def main():
             desc = "  ".join(f"站{sid}:{txt}" for sid, txt in sorted(status.items()))
             done = sum(1 for txt in status.values() if txt in _TERMINAL_STATUSES)
             pct = 90 + int(9 * done / max(1, len(status)))
-            splash.set_progress(min(pct, 99), f"正在連接相機… {desc}" if desc else "正在連接相機…")
+            splash.set_progress(min(pct, 99),
+                                f"正在連接相機… {desc}" if desc else "正在連接相機…",
+                                process_events=False)
 
         def on_status(station_id, text):
             status[station_id] = text
@@ -237,6 +273,16 @@ def main():
             if state["cameras_done"]:
                 return
             state["cameras_done"] = True
+            # 一定要斷開訊號：這個 handler 若留著，之後每一次連線（含使用者
+            # 手動按「連線選定相機」）open_camera() 發出的 camera_status_changed
+            # 都還是會跑進來更新一個早就關掉的載入畫面。載入畫面的任務到此
+            # 為止，不該再跟著主程式的正常操作跑。
+            for st in stations:
+                try:
+                    st.camera_status_changed.disconnect(on_status)
+                except (TypeError, RuntimeError):
+                    # 已經斷開、或 C++ 物件已銷毀，都不影響收尾。
+                    pass
             splash.set_progress(100, "完成")
             splash.close()
 
