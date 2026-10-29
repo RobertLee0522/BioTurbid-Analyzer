@@ -1879,6 +1879,7 @@ class CameraStationWidget(QWidget):
             self.btn_record.setText("■ 停止記錄")
             self.btn_record.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;")
             self.lbl_rec_badge.setText("● 記錄中 0 筆")
+            self.lbl_rec_badge.setToolTip(f"儲存位置：{self._session_dir}")
         except Exception as e:
             QMessageBox.warning(self, "記錄失敗", str(e))
 
@@ -2279,6 +2280,7 @@ class MainWindow(QMainWindow):
         # 狀態列的 showMessage() 會暫時蓋掉左邊的按鈕，改用自己的訊息標籤
         self.lbl_status_msg = QLabel()
         self.lbl_status_msg.setStyleSheet("color: #90CAF9; padding-left: 10px;")
+        self.lbl_status_msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.statusBar().addWidget(self.lbl_status_msg, 1)
         self._status_msg_timer = QTimer(self, singleShot=True)
         self._status_msg_timer.timeout.connect(self.lbl_status_msg.clear)
@@ -2330,20 +2332,39 @@ class MainWindow(QMainWindow):
         if recording:
             for s in recording:
                 s._stop_recording()
-            msg = f"已停止記錄：站{'、'.join(str(s.station_id) for s in recording)}"
+            self._show_status("已停止記錄，檔案位置 — " + self._session_dirs_text(recording),
+                              tooltip=self._session_dirs_text(recording, "\n"))
         else:
             streaming = [s for s in self.stations if s.is_streaming]
             for s in streaming:
                 s._start_recording()
-            started = [s.station_id for s in streaming if s._recording]
-            msg = (f"開始記錄：站{'、'.join(map(str, started))}" if started
-                   else "沒有任何站台正在讀取影像，無法記錄")
-        self._show_status(msg)
+            started = [s for s in streaming if s._recording]
+            if started:
+                # 記錄期間一直顯示儲存位置（不自動消失），停止記錄時才換掉
+                self._show_status("記錄中，儲存位置 — " + self._session_dirs_text(started), ms=0,
+                                  tooltip=self._session_dirs_text(started, "\n"))
+            else:
+                self._show_status("沒有任何站台正在讀取影像，無法記錄")
         self._refresh_record_all_button()
 
-    def _show_status(self, msg: str, ms: int = 8000):
+    @staticmethod
+    def _session_dirs_text(stations, sep="　｜　"):
+        """狀態列空間有限：各站存在同一個儲存路徑底下時（各站只差 stationN
+        子資料夾），只列一次共同路徑；否則逐站列出。sep 為換行時一律逐站列出完整路徑（給 tooltip 用）。"""
+        roots = {os.path.dirname(os.path.dirname(s._session_dir)) for s in stations}
+        if sep != "\n" and len(roots) == 1:
+            ids = "、".join(str(s.station_id) for s in stations)
+            return f"{roots.pop()}（站{ids} 各自在 stationN 子資料夾）"
+        return sep.join(f"站{s.station_id}：{s._session_dir}" for s in stations)
+
+    def _show_status(self, msg: str, ms: int = 8000, tooltip: str = ""):
+        """ms=0 表示一直顯示，直到下一則訊息取代。路徑太長被截斷時，滑鼠停在
+        訊息上可從 tooltip 看完整內容；文字也可以用滑鼠選取複製。"""
         self.lbl_status_msg.setText(msg)
-        self._status_msg_timer.start(ms)
+        self.lbl_status_msg.setToolTip(tooltip)
+        self._status_msg_timer.stop()
+        if ms > 0:
+            self._status_msg_timer.start(ms)
 
     def _refresh_record_all_button(self):
         recording = any(s._recording for s in self.stations)
