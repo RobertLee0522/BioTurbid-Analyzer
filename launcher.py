@@ -245,8 +245,9 @@ def main():
             window.setAttribute(Qt.WA_DeleteOnClose)
             window.destroyed.connect(app.quit)
             # 視窗本身這時就可以顯示了（建立 UI 不需要等相機連線）。相機連線
-            # 是否成功不影響介面能不能開啟，兩者分開處理。
-            window.show()
+            # 是否成功不影響介面能不能開啟，兩者分開處理。三站並排需要寬一點
+            # 的畫面，直接放到最大。
+            window.showMaximized()
             _startup_timeline.append((time.perf_counter() - _T0, "主視窗 show() 完成"))
             # 必須在回到事件迴圈「之前」就訂閱各站的連線狀態：各站的
             # auto_connect 計時器（300ms 起跳）在建立介面期間早就到期了，

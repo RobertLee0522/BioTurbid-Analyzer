@@ -366,7 +366,11 @@ def measure_folder(folder_path: Path, roi=None) -> dict:
 
     accum = {k: [] for k in ("R", "G", "B", "Intensity", "Luminance", "H", "S")}
     for png in pngs:
-        img = _cv2.imread(str(png))
+        try:
+            # cv2.imread 遇到中文等非 ASCII 路徑會直接回傳 None（樣本會被默默略過），改用 imdecode
+            img = _cv2.imdecode(np.fromfile(str(png), dtype=np.uint8), _cv2.IMREAD_COLOR)
+        except OSError:
+            img = None
         if img is None:
             continue
         if roi:
