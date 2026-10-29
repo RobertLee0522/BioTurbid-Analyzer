@@ -30,7 +30,8 @@ from PyQt5.QtWidgets import (
     QLabel, QPushButton, QGroupBox, QSpinBox, QMessageBox,
     QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton,
     QCheckBox, QTabWidget, QSizePolicy, QScrollArea, QTableWidget,
-    QTableWidgetItem, QHeaderView, QDoubleSpinBox, QFileDialog
+    QTableWidgetItem, QHeaderView, QDoubleSpinBox, QFileDialog, QDialog,
+    QAbstractSpinBox
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint
 from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
@@ -789,6 +790,8 @@ class ComprehensiveAnalysisPage(ThrottledRedrawMixin, QWidget):
             "Luminance": 0.15, "R": 0.05, "H": 0.05, "S": 0.05
         }
         self._current_stats = {}
+        # 最近一次的預測結果 (預測值, 嚴重程度, 顏色)，給監看欄顯示精簡版
+        self.last_estimate = None
         self._setup_ui()
         self._redraw_chart()
 
@@ -972,11 +975,26 @@ class ComprehensiveAnalysisPage(ThrottledRedrawMixin, QWidget):
         if est_ntu <= 10: severity, c = "正常", "#00DC00"
         elif est_ntu <= 100: severity, c = "偏高", "#FFFF00"
         else: severity, c = "過高", "#FF4040"
+        self.last_estimate = (est_ntu, severity, c)
 
         self.lbl_pred_result.setText(f"當前綜合分數: {live_score:.1f}  ➤  預測 WBC: {est_ntu:.1f} 【{severity}】")
         self.lbl_pred_result.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {c}; background-color: #1A1A1A; padding: 12px; border: 2px solid {c}; border-radius: 8px;")
 
 # ─────────────────────  CameraStationWidget（單一偵測站）───────
+
+# 第二層分頁（分析圖表內的站台/圖表分頁）共用樣式
+SUB_TAB_STYLE = """
+    QTabWidget::pane  { border: none; background: #121212; }
+    QTabBar::tab {
+        background: #1E1E1E; color: #888;
+        padding: 8px 18px; border: none;
+        border-bottom: 2px solid transparent; font-size: 14px; font-weight: bold;
+    }
+    QTabBar::tab:selected {
+        color: #FFFFFF; border-bottom: 2px solid #378ADD; background: #121212;
+    }
+    QTabBar::tab:hover { color: #CCC; background: #252525; }
+"""
 
 class CameraStationWidget(QWidget):
     """一個獨立的相機偵測站：連線／ROI／即時統計／NTU比對／綜合預測／記錄。
@@ -1066,6 +1084,7 @@ class CameraStationWidget(QWidget):
         self._auto_connect_retries = 0
 
         self._setup_ui()
+        self.camera_status_changed.connect(lambda _sid, status: self._update_conn_badge(status))
 
         QTimer.singleShot(100, self.load_config)
         # 3 站的自動連線稍微錯開時間；真正保證「同一時間只有一站在動相機」
@@ -1078,68 +1097,136 @@ class CameraStationWidget(QWidget):
                              f"default_station{self.station_id}.json")
 
     def _setup_ui(self):
-        self.tab_widget = QTabWidget()
-        self.tab_widget.setStyleSheet("""
-            QTabWidget::pane  { border: none; }
-            QTabBar::tab {
-                background: #1E1E1E; color: #888;
-                padding: 10px 20px; border: none;
-                border-bottom: 2px solid transparent; font-size: 15px; font-weight: bold;
-            }
-            QTabBar::tab:selected {
-                color: #FFFFFF; border-bottom: 2px solid #378ADD; background: #121212;
-            }
-            QTabBar::tab:hover { color: #CCC; background: #252525; }
-        """)
+        """本站在主視窗「即時監看」頁裡佔一欄：標題列、即時畫面、曝光/白平衡、
+        光強與預測值。開始前才調的設定（連線、解析度、ROI、記錄…）收進
+        ⚙ 設定視窗；分析圖表放在 analysis_tabs，由 MainWindow 放進「分析圖表」分頁。"""
+        # ── 分析圖表（不放在本欄裡，交給 MainWindow 擺放）──
+        self.chart_page = ChartPage()
+        self.ntu_curve_page = NTUCurvePage()
+        self.comp_analysis_page = ComprehensiveAnalysisPage()
+        self.analysis_tabs = QTabWidget()
+        self.analysis_tabs.setStyleSheet(SUB_TAB_STYLE)
+        self.analysis_tabs.addTab(self.comp_analysis_page, "🧪  綜合預測分析")
+        self.analysis_tabs.addTab(self.ntu_curve_page, "📊  單一 NTU 曲線")
+        self.analysis_tabs.addTab(self.chart_page,     "📈  即時折線圖")
+
+        # ── ⚙ 設定視窗：非模態，開著也能繼續看畫面、拖曳 ROI ──
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle(f"站台 {self.station_id} 設定")
+        self.settings_dialog.setModal(False)
+        self.settings_dialog.resize(460, 820)
+        settings_panel = QWidget()
+        settings_layout = QVBoxLayout(settings_panel)
+        settings_layout.setSpacing(6)
+        settings_layout.addWidget(self._build_camera_group())
+        settings_layout.addWidget(self._build_stats_group())
+        settings_layout.addWidget(self._build_ctrl_group())
+        settings_layout.addWidget(self._build_roi_group())
+        settings_layout.addWidget(self._build_record_group())
+        settings_layout.addStretch()
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setWidget(settings_panel)
+        settings_scroll.setStyleSheet("QScrollArea { border: none; }")
+        dlg_layout = QVBoxLayout(self.settings_dialog)
+        dlg_layout.setContentsMargins(0, 0, 0, 0)
+        dlg_layout.addWidget(settings_scroll)
+
+        # ── 監看欄 ──
+        self.setObjectName("stationColumn")
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.addWidget(self.tab_widget)
+        root_layout.setContentsMargins(6, 6, 6, 6)
+        root_layout.setSpacing(6)
 
-        main_page   = QWidget()
-        main_layout = QHBoxLayout(main_page)
-
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
-        left_layout.setSpacing(6)
-        left_layout.addWidget(self._build_camera_group())
-        left_layout.addWidget(self._build_stats_group())
-        left_layout.addWidget(self._build_ctrl_group())
-        left_layout.addWidget(self._build_roi_group())
-        left_layout.addWidget(self._build_record_group())
-        left_layout.addStretch()
-
-        left_scroll = QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setFixedWidth(440)
-        left_scroll.setWidget(left_panel)
-        left_scroll.setStyleSheet("QScrollArea { border: none; }")
-
-        right_panel  = QWidget()
-        right_layout = QVBoxLayout(right_panel)
-
-        self.lbl_mode_hint = QLabel("🟢 模式：框選納入 (Include)")
-        self.lbl_mode_hint.setStyleSheet("color: #00DC00; font-size: 15px; font-weight: bold; padding: 4px 6px;")
-        right_layout.addWidget(self.lbl_mode_hint)
+        header = QHBoxLayout()
+        lbl_title = QLabel(f"站台 {self.station_id}")
+        lbl_title.setStyleSheet("color: #90CAF9; font-size: 18px; font-weight: bold;")
+        header.addWidget(lbl_title)
+        self.lbl_conn = QLabel()
+        header.addWidget(self.lbl_conn)
+        header.addStretch()
+        self.lbl_rec_badge = QLabel()
+        self.lbl_rec_badge.setStyleSheet("color: #FF5252; font-weight: bold;")
+        header.addWidget(self.lbl_rec_badge)
+        self.lbl_mode_hint = QLabel()
+        header.addWidget(self.lbl_mode_hint)
+        self.btn_settings = QPushButton("⚙ 設定")
+        self.btn_settings.setStyleSheet("padding: 4px 10px;")
+        self.btn_settings.clicked.connect(self.open_settings)
+        header.addWidget(self.btn_settings)
+        root_layout.addLayout(header)
 
         self.image_label = ROIDrawLabel("無影像")
         self.image_label.setAlignment(Qt.AlignCenter)
         self.image_label.setStyleSheet("background-color: #000; border: 2px solid #555;")
         self.image_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.image_label.setMinimumSize(640, 480)
+        self.image_label.setMinimumSize(320, 240)
         self.image_label.roi_selected.connect(self.on_roi_dragged)
-        right_layout.addWidget(self.image_label, 1)
+        root_layout.addWidget(self.image_label, 1)
 
-        main_layout.addWidget(left_scroll)
-        main_layout.addWidget(right_panel, 1)
+        # 曝光/白平衡：改值就直接套用到相機（不用再按「設置」）。連按
+        # 「+」「−」時用計時器合併成最後一次再送，避免一直對相機下指令。
+        self._exposure_timer = QTimer(self, singleShot=True, interval=200)
+        self._exposure_timer.timeout.connect(self.set_exposure)
+        self._wb_timer = QTimer(self, singleShot=True, interval=200)
+        self._wb_timer.timeout.connect(self.set_white_balance)
 
-        self.chart_page = ChartPage()
-        self.ntu_curve_page = NTUCurvePage()
-        self.comp_analysis_page = ComprehensiveAnalysisPage()
+        ctrl_row = QHBoxLayout()
+        self.spin_exposure = self._stepper(ctrl_row, "曝光", -15, 0, 1, -4, self._exposure_timer)
+        ctrl_row.addSpacing(12)
+        self.spin_wb = self._stepper(ctrl_row, "白平衡", 2000, 10000, 100, 4600, self._wb_timer, suffix=" K")
+        ctrl_row.addStretch()
+        root_layout.addLayout(ctrl_row)
 
-        self.tab_widget.addTab(main_page,           "📷  主畫面")
-        self.tab_widget.addTab(self.comp_analysis_page, "🧪  綜合預測分析")
-        self.tab_widget.addTab(self.ntu_curve_page, "📊  單一 NTU 曲線")
-        self.tab_widget.addTab(self.chart_page,     "📈  即時折線圖")
+        readout = QHBoxLayout()
+        self.lbl_intensity = QLabel("光強: --")
+        self.lbl_intensity.setStyleSheet("color: #FFD700; font-size: 16px; font-weight: bold;")
+        readout.addWidget(self.lbl_intensity)
+        readout.addStretch()
+        self.lbl_pred_brief = QLabel("預測 WBC: --")
+        self.lbl_pred_brief.setStyleSheet("color: #AAA; font-size: 16px; font-weight: bold;")
+        readout.addWidget(self.lbl_pred_brief)
+        root_layout.addLayout(readout)
+
+        self._on_mode_change(True)
+        self._update_conn_badge()
+
+    def _stepper(self, layout, label, lo, hi, step, val, apply_timer, suffix=""):
+        """「標籤 − [數值] +」一組；回傳中間的 QSpinBox。"""
+        layout.addWidget(QLabel(label))
+        sp = QSpinBox()
+        sp.setRange(lo, hi); sp.setSingleStep(step); sp.setValue(val); sp.setSuffix(suffix)
+        sp.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        sp.setAlignment(Qt.AlignCenter)
+        sp.setKeyboardTracking(False)  # 手動輸入時按 Enter 才算數
+        sp.setMinimumWidth(70)
+        sp.setStyleSheet("font-size: 15px; font-weight: bold; padding: 3px;")
+        sp.valueChanged.connect(lambda _v: apply_timer.start())
+        # stepBy() 會把數字反白選取，按完 −/+ 後取消選取，畫面比較乾淨
+        btn_minus = QPushButton("−"); btn_minus.clicked.connect(lambda: (sp.stepDown(), sp.lineEdit().deselect()))
+        btn_plus  = QPushButton("+"); btn_plus.clicked.connect(lambda: (sp.stepUp(), sp.lineEdit().deselect()))
+        for b in (btn_minus, btn_plus):
+            b.setFixedSize(30, 30)
+            b.setStyleSheet("font-size: 16px; font-weight: bold;")
+        layout.addWidget(btn_minus); layout.addWidget(sp); layout.addWidget(btn_plus)
+        return sp
+
+    def open_settings(self):
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
+
+    def _update_conn_badge(self, status: str = ""):
+        """標題列的連線狀態。status 是 camera_status_changed 的過程訊息
+        （連接中、自動連線失敗），其餘情況依目前相機/讀取狀態決定。"""
+        if self.cam is not None and self.cam.isOpened():
+            text, color = ("● 讀取中", "#4CAF50") if self.is_streaming else ("● 已連線（未讀取）", "#FFA726")
+        elif status and status != "已連線":
+            text, color = f"○ {status}", ("#FF5252" if "失敗" in status else "#FFA726")
+        else:
+            text, color = "○ 未連線", "#888"
+        self.lbl_conn.setText(text)
+        self.lbl_conn.setStyleSheet(f"color: {color}; font-weight: bold; padding-left: 8px;")
 
     def _grp(self, title):
         g = QGroupBox(title)
@@ -1204,8 +1291,7 @@ class CameraStationWidget(QWidget):
         self.lbl_r = lbl("R: --"); self.lbl_h = lbl("H: --°")
         self.lbl_g = lbl("G: --"); self.lbl_s = lbl("S: --%")
         self.lbl_b = lbl("B: --"); self.lbl_l = lbl("亮度: --")
-        self.lbl_intensity = lbl("光強: --")
-        self.lbl_intensity.setStyleSheet("color: #FFD700; font-weight: bold;")
+        # 光強顯示在監看欄畫面下方（見 _setup_ui）
         self.lbl_exposure = lbl("曝光: --")
         self.lbl_wb  = lbl("WB: --")
         self.lbl_res = lbl("解析度: --")
@@ -1217,7 +1303,7 @@ class CameraStationWidget(QWidget):
 
         widgets = [
             self.lbl_r, self.lbl_h, self.lbl_g, self.lbl_s, self.lbl_b, self.lbl_l,
-            self.lbl_intensity, None, self.lbl_exposure, self.lbl_wb,
+            self.lbl_exposure, self.lbl_wb,
             self.lbl_res, None, self.lbl_roi_mode, None,
             self.lbl_ntu_status, None, self.lbl_fps, None,
         ]
@@ -1248,8 +1334,7 @@ class CameraStationWidget(QWidget):
             lay.addLayout(h)
             return sp
 
-        self.spin_exposure = row_spin("曝光 (-15~0):", -15, 0, 1, -4, self.set_exposure)
-        self.spin_wb       = row_spin("白平衡 (K):",  2000, 10000, 100, 4600, self.set_white_balance)
+        # 曝光/白平衡在監看欄畫面下方調整（見 _setup_ui），這裡只留 FPS。
         self.spin_fps      = row_spin("目標 FPS:",    1, 120, 1, 5, self.set_fps)
         
         ntu_lay = QHBoxLayout()
@@ -1368,13 +1453,16 @@ class CameraStationWidget(QWidget):
         return grp
 
     def _on_mode_change(self, checked):
+        # 監看欄標題列空間有限，只放簡短標示；完整說明放在 tooltip。
         if self.radio_include.isChecked():
             self.image_label.set_mode("include")
-            self.lbl_mode_hint.setText("🟢 模式：框選納入 (Include) — 拖曳框出要計算的範圍")
+            self.lbl_mode_hint.setText("🟢 拖曳=納入")
+            self.lbl_mode_hint.setToolTip("在畫面上拖曳，框出要計算的範圍（可在 ⚙ 設定切換）")
             self.lbl_mode_hint.setStyleSheet("color: #00DC00; font-size: 13px; padding: 2px 6px;")
         else:
             self.image_label.set_mode("exclude")
-            self.lbl_mode_hint.setText("🔴 模式：框選排除 (Exclude) — 拖曳框出要忽略的範圍")
+            self.lbl_mode_hint.setText("🔴 拖曳=排除")
+            self.lbl_mode_hint.setToolTip("在畫面上拖曳，框出要忽略的範圍（可在 ⚙ 設定切換）")
             self.lbl_mode_hint.setStyleSheet("color: #FF4040; font-size: 13px; padding: 2px 6px;")
 
     def on_roi_dragged(self, x, y, w, h, mode):
@@ -1499,6 +1587,7 @@ class CameraStationWidget(QWidget):
             self.btn_apply_res.setEnabled(False)
             self.image_label.setPixmap(QPixmap())
             self.image_label.setText("無影像")
+            self._update_conn_badge()
             return
 
         txt = self.combo_cams.currentText()
@@ -1615,6 +1704,7 @@ class CameraStationWidget(QWidget):
             if self.stream_thread: self.stream_thread.stop(); self.stream_thread = None
             self.btn_start.setText("開始讀取")
             self.is_streaming = False
+        self._update_conn_badge()
 
     def auto_connect(self):
         """各站優先自動連線到對應的相機編號（站台1→優先裝置0、站台2→優先裝置1、
@@ -1788,6 +1878,7 @@ class CameraStationWidget(QWidget):
 
             self.btn_record.setText("■ 停止記錄")
             self.btn_record.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;")
+            self.lbl_rec_badge.setText("● 記錄中 0 筆")
         except Exception as e:
             QMessageBox.warning(self, "記錄失敗", str(e))
 
@@ -1832,6 +1923,7 @@ class CameraStationWidget(QWidget):
         self.btn_record.setText("▶ 開始記錄")
         self.btn_record.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;")
         self.lbl_record_status.setText("● 已停止記錄")
+        self.lbl_rec_badge.setText("")
 
     def _write_record(self, stats: dict):
         if not self._recording or self._csv_writer is None: return
@@ -1864,6 +1956,7 @@ class CameraStationWidget(QWidget):
         ])
         self._record_count += 1
         self.lbl_record_count.setText(f"已記錄: {self._record_count} 筆  |  截圖: {getattr(self, '_shot_count', 0)} 張")
+        self.lbl_rec_badge.setText(f"● 記錄中 {self._record_count} 筆")
 
     def save_snapshot(self, folder: str, ts: str) -> bool:
         """把目前最新一幀存成 folder/station{N}_{ts}.png，供主視窗「一鍵儲存」使用。"""
@@ -1908,6 +2001,14 @@ class CameraStationWidget(QWidget):
             if self._overview_ntu_page is not None:
                 self._overview_ntu_page.update_measurement(ntu_val, stats)
             self.comp_analysis_page.update_measurement(stats)
+        est = self.comp_analysis_page.last_estimate
+        if est is not None and not analysis_paused:
+            est_val, severity, color = est
+            self.lbl_pred_brief.setText(f"預測 WBC: {est_val:.1f}【{severity}】")
+            self.lbl_pred_brief.setStyleSheet(f"color: {color}; font-size: 16px; font-weight: bold;")
+        else:
+            self.lbl_pred_brief.setText("預測 WBC: --")
+            self.lbl_pred_brief.setStyleSheet("color: #AAA; font-size: 16px; font-weight: bold;")
 
         hex_color = "#{:02X}{:02X}{:02X}".format(int(stats['R']), int(stats['G']), int(stats['B']))
         self.lbl_main.setText(f"當前平均顏色: {hex_color}")
@@ -2112,17 +2213,20 @@ class NTUOverviewWidget(QWidget):
 # ─────────────────────  MainWindow（3 站台頂層視窗）─────────────
 
 class MainWindow(QMainWindow):
-    """頂層視窗：3 個獨立的 CameraStationWidget 分頁 + NTU 總覽分頁 + 共用的 CPU/RAM 狀態列。"""
+    """頂層視窗：「即時監看」頁三站並排（每站一欄）、「分析圖表」頁放 NTU 總覽與
+    各站圖表，底部狀態列放三站共用的操作與 CPU/RAM。"""
 
     STATION_COUNT = 3
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("USB Camera Analysis - 電腦版相機分析（3 站）")
-        self.resize(1360, 900)
+        self.resize(1600, 900)
+        self.setStyleSheet("QMainWindow { background-color: #121212; }")
 
         self.tab_widget = QTabWidget()
         self.tab_widget.setStyleSheet("""
+            QTabWidget::pane { border: none; background: #121212; }
             QTabBar::tab {
                 background: #1E1E1E; color: #AAA;
                 padding: 8px 24px; border: none; font-size: 14px; font-weight: bold;
@@ -2132,23 +2236,52 @@ class MainWindow(QMainWindow):
         """)
         self.setCentralWidget(self.tab_widget)
 
+        # ── 即時監看：三站並排，每站一欄 ──
+        monitor_page = QWidget()
+        monitor_page.setStyleSheet("background-color: #121212;")
+        monitor_layout = QHBoxLayout(monitor_page)
+        monitor_layout.setContentsMargins(6, 6, 6, 6)
+        monitor_layout.setSpacing(6)
+
         self.stations = []
         for i in range(1, self.STATION_COUNT + 1):
             station = CameraStationWidget(station_id=i)
-            self.tab_widget.addTab(station, f"站台 {i}")
+            if i > 1:
+                sep = QFrame()
+                sep.setFrameShape(QFrame.VLine)
+                sep.setStyleSheet("color: #333;")
+                monitor_layout.addWidget(sep)
+            monitor_layout.addWidget(station, 1)
             self.stations.append(station)
+        self.tab_widget.addTab(monitor_page, "📷 即時監看")
 
-        # ── NTU 總覽分頁：並排顯示 3 站各自的 NTU 曲線，接上各站的即時資料 ──
+        # ── 分析圖表：NTU 總覽（3 站並排的 NTU 曲線，接上各站的即時資料）+ 各站圖表 ──
+        analysis_tabs = QTabWidget()
+        analysis_tabs.setStyleSheet(SUB_TAB_STYLE)
         self.ntu_overview = NTUOverviewWidget(self.STATION_COUNT)
-        self.tab_widget.addTab(self.ntu_overview, "📊 NTU 總覽（3站同步）")
+        analysis_tabs.addTab(self.ntu_overview, "📊 NTU 總覽（3站同步）")
         for i, station in enumerate(self.stations):
             station._overview_ntu_page = self.ntu_overview.station_pages[i]
+            analysis_tabs.addTab(station.analysis_tabs, f"站台 {station.station_id}")
+        self.tab_widget.addTab(analysis_tabs, "📈 分析圖表")
 
-        # ── 一鍵儲存：不用切到每一站各按一次 ──
+        # ── 一鍵儲存／全部記錄：不用一站一站按 ──
         self.btn_save_all = QPushButton("📸 一鍵儲存（3站）")
         self.btn_save_all.setStyleSheet("background-color: #378ADD; color: white; font-weight: bold; padding: 4px 14px;")
         self.btn_save_all.clicked.connect(self.save_all_snapshots)
         self.statusBar().addWidget(self.btn_save_all)
+
+        self.btn_record_all = QPushButton()
+        self.btn_record_all.clicked.connect(self.toggle_record_all)
+        self.statusBar().addWidget(self.btn_record_all)
+        self._refresh_record_all_button()
+
+        # 狀態列的 showMessage() 會暫時蓋掉左邊的按鈕，改用自己的訊息標籤
+        self.lbl_status_msg = QLabel()
+        self.lbl_status_msg.setStyleSheet("color: #90CAF9; padding-left: 10px;")
+        self.statusBar().addWidget(self.lbl_status_msg, 1)
+        self._status_msg_timer = QTimer(self, singleShot=True)
+        self._status_msg_timer.timeout.connect(self.lbl_status_msg.clear)
 
         # ── 共用 CPU/RAM 狀態列（避免 3 站各自重複讀取） ──
         self.lbl_cpu = QLabel("CPU: --%")
@@ -2188,10 +2321,46 @@ class MainWindow(QMainWindow):
                 os.rmdir(folder)
             except OSError:
                 pass
-        self.statusBar().showMessage(msg, 8000)
+        self._show_status(msg)
         logging.info(f"[一鍵儲存] {msg}")
 
+    def toggle_record_all(self):
+        """有任何一站在記錄 → 全部停止；否則讓所有正在讀取影像的站開始記錄。"""
+        recording = [s for s in self.stations if s._recording]
+        if recording:
+            for s in recording:
+                s._stop_recording()
+            msg = f"已停止記錄：站{'、'.join(str(s.station_id) for s in recording)}"
+        else:
+            streaming = [s for s in self.stations if s.is_streaming]
+            for s in streaming:
+                s._start_recording()
+            started = [s.station_id for s in streaming if s._recording]
+            msg = (f"開始記錄：站{'、'.join(map(str, started))}" if started
+                   else "沒有任何站台正在讀取影像，無法記錄")
+        self._show_status(msg)
+        self._refresh_record_all_button()
+
+    def _show_status(self, msg: str, ms: int = 8000):
+        self.lbl_status_msg.setText(msg)
+        self._status_msg_timer.start(ms)
+
+    def _refresh_record_all_button(self):
+        recording = any(s._recording for s in self.stations)
+        # 每秒都會被呼叫，狀態沒變就不重設樣式（setStyleSheet 會觸發重新排版）
+        if recording == getattr(self, "_record_all_shown", None):
+            return
+        self._record_all_shown = recording
+        if recording:
+            self.btn_record_all.setText("■ 全部停止記錄")
+            self.btn_record_all.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 4px 14px;")
+        else:
+            self.btn_record_all.setText("▶ 全部開始記錄")
+            self.btn_record_all.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 4px 14px;")
+
     def update_hw_stats(self):
+        # 各站也能在自己的 ⚙ 設定裡單獨開始/停止記錄，順便每秒同步按鈕狀態
+        self._refresh_record_all_button()
         try:
             cpu = psutil.cpu_percent()
             ram = psutil.virtual_memory().percent
@@ -2226,5 +2395,5 @@ if __name__ == "__main__":
     font.setPointSize(11)
     app.setFont(font)
     window = MainWindow()
-    window.show()
+    window.showMaximized()
     sys.exit(app.exec_())
