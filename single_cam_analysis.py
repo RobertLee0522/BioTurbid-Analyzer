@@ -1865,6 +1865,22 @@ class CameraStationWidget(QWidget):
         self._record_count += 1
         self.lbl_record_count.setText(f"已記錄: {self._record_count} 筆  |  截圖: {getattr(self, '_shot_count', 0)} 張")
 
+    def save_snapshot(self, folder: str, ts: str) -> bool:
+        """把目前最新一幀存成 folder/station{N}_{ts}.png，供主視窗「一鍵儲存」使用。"""
+        if self._latest_frame is None:
+            return False
+        try:
+            path = os.path.join(folder, f"station{self.station_id}_{ts}.png")
+            # cv2.imwrite 不支援非 ASCII 路徑，改用 imencode + tofile
+            ok, buf = cv2.imencode(".png", self._latest_frame)
+            if not ok:
+                return False
+            buf.tofile(path)
+            return True
+        except Exception:
+            logging.error(f"[Station {self.station_id}] 一鍵儲存失敗", exc_info=True)
+            return False
+
     def make_bar(self, value: float, max_val: float = 100, width: int = 10) -> str:
         filled = max(0, min(width, int(value / max_val * width)))
         return "▓" * filled + "░" * (width - filled)
@@ -2128,6 +2144,12 @@ class MainWindow(QMainWindow):
         for i, station in enumerate(self.stations):
             station._overview_ntu_page = self.ntu_overview.station_pages[i]
 
+        # ── 一鍵儲存：不用切到每一站各按一次 ──
+        self.btn_save_all = QPushButton("📸 一鍵儲存（3站）")
+        self.btn_save_all.setStyleSheet("background-color: #378ADD; color: white; font-weight: bold; padding: 4px 14px;")
+        self.btn_save_all.clicked.connect(self.save_all_snapshots)
+        self.statusBar().addWidget(self.btn_save_all)
+
         # ── 共用 CPU/RAM 狀態列（避免 3 站各自重複讀取） ──
         self.lbl_cpu = QLabel("CPU: --%")
         self.lbl_ram = QLabel("RAM: --%")
@@ -2140,6 +2162,34 @@ class MainWindow(QMainWindow):
         self.timer_hw = QTimer(self)
         self.timer_hw.timeout.connect(self.update_hw_stats)
         self.timer_hw.start(1000)
+
+    def save_all_snapshots(self):
+        """同時儲存 3 站目前畫面到 <儲存路徑>/snapshots/<時間>/ 同一個資料夾。"""
+        root = next((s._save_dir for s in self.stations
+                     if s._save_dir and os.path.isdir(s._save_dir)), "")
+        if not root:
+            root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "result")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        folder = os.path.join(root, "snapshots", ts)
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception as e:
+            QMessageBox.warning(self, "儲存失敗", str(e))
+            return
+        saved = [s.station_id for s in self.stations if s.save_snapshot(folder, ts)]
+        missed = [s.station_id for s in self.stations if s.station_id not in saved]
+        if saved:
+            msg = f"已儲存 站{'、'.join(map(str, saved))} → {folder}"
+            if missed:
+                msg += f"（站{'、'.join(map(str, missed))} 無影像，略過）"
+        else:
+            msg = "沒有任何站台有影像可儲存"
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass
+        self.statusBar().showMessage(msg, 8000)
+        logging.info(f"[一鍵儲存] {msg}")
 
     def update_hw_stats(self):
         try:
