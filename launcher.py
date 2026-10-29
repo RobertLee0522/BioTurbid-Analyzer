@@ -5,7 +5,7 @@ BioTurbid Analyzer 啟動器
 --------------------------------
 提供一個帶啟動畫面（Splash Screen）的啟動流程：
   1. 顯示啟動畫面（Logo + 進度條 + 狀態文字）
-  2. 背景載入主程式所需的重量級模組（OpenCV / matplotlib / scikit-learn 等）
+  2. 背景載入主程式所需的重量級模組（OpenCV / matplotlib / SciPy 等）
   3. 建立主視窗並顯示，關閉啟動畫面
 
 供桌面捷徑呼叫：
@@ -13,8 +13,15 @@ BioTurbid Analyzer 啟動器
 """
 import os
 import sys
+import time
 import logging
 import traceback
+
+# 啟動各階段的耗時紀錄（相對於行程啟動），載入畫面關閉時一次寫進
+# camera_debug.log。不同電腦的啟動時間差很多，有這份紀錄才看得出慢在
+# 載入模組、建立介面、還是連接相機。
+_T0 = time.perf_counter()
+_startup_timeline = []
 
 # 確保工作目錄為本檔案所在目錄，讓 single_cam_analysis.py 內的相對路徑
 # （default.json、raw_points.json 等）能正確被讀到，不受捷徑啟動時的
@@ -23,6 +30,10 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(APP_DIR)
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+
+# 關閉 MSMF 硬體轉換以加快相機開啟（理由見 single_cam_analysis.py），
+# 必須在下面 step_import() 第一次 import cv2 之前設定。
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
 
 def _log_uncaught_exception(exc_type, exc_value, exc_tb):
@@ -149,6 +160,7 @@ class SplashScreen(QWidget):
         的使用者點擊（例如「中斷連線」）插進來釋放掉 self.cam，讓
         open_camera() 後半段對著已釋放的相機繼續操作。那條路徑本來也不需要
         自己 processEvents——scan_cameras()/open_camera() 內部已經有了。"""
+        _startup_timeline.append((time.perf_counter() - _T0, message))
         self.progress.setValue(value)
         self.status_label.setText(message)
         if process_events:
@@ -205,12 +217,10 @@ def main():
             import cv2  # noqa: F401
             splash.set_progress(40, "載入圖表模組（matplotlib）…")
             import matplotlib  # noqa: F401
-            splash.set_progress(60, "載入分析模組（NumPy / SciPy / scikit-learn）…")
+            # scikit-learn 只有 wbc_curve_editor.py 會用到，主程式不需要，
+            # 不在這裡預先載入（實測可省 0.5~1.5 秒）。
+            splash.set_progress(60, "載入分析模組（NumPy / SciPy）…")
             import numpy, scipy  # noqa: F401
-            try:
-                import sklearn  # noqa: F401
-            except ImportError:
-                pass
             splash.set_progress(80, "載入主程式…")
             import single_cam_analysis
             state["module"] = single_cam_analysis
@@ -285,13 +295,17 @@ def main():
                     pass
             splash.set_progress(100, "完成")
             splash.close()
+            # logging 是在 import single_cam_analysis 時才設定好的（寫入
+            # camera_debug.log），所以前面的階段先記在清單裡，到這裡一次寫出。
+            logging.info("[launcher] 啟動耗時：\n" + "\n".join(
+                f"  {t:6.2f}s  {msg}" for t, msg in _startup_timeline))
 
         refresh_splash_text()
         if not stations:
             finish()
         else:
-            # 安全逾時：相機連線最多等 20 秒（涵蓋掃描 + 3 站冷卻延遲 +
-            # 讀取重試），逾時就不再等，讓使用者直接進主畫面手動處理。
+            # 安全逾時：相機連線最多等 20 秒（涵蓋 3 站依序開啟 + 讀取
+            # 重試），逾時就不再等，讓使用者直接進主畫面手動處理。
             QTimer.singleShot(20000, finish)
 
     QTimer.singleShot(80, step_import)
