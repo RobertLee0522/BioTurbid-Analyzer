@@ -52,6 +52,16 @@ try:
 except ImportError:
     _HAS_SCIPY = False
 
+def imwrite_unicode(path: str, img: np.ndarray) -> None:
+    """存圖檔，支援中文等非 ASCII 路徑（cv2.imwrite 遇到這種路徑會直接回傳
+    False、不丟例外，檔案就靜靜地沒存到）。失敗時丟出例外。"""
+    ext = os.path.splitext(path)[1] or ".png"
+    ok, buf = cv2.imencode(ext, img)
+    if not ok:
+        raise IOError(f"影像編碼失敗：{path}")
+    buf.tofile(path)
+
+
 # ─────────────────────  CameraThread  ──────────────────────────
 
 class CameraThread(QThread):
@@ -1077,6 +1087,7 @@ class CameraStationWidget(QWidget):
         self._session_dir    = None
         self._summary_path   = None
         self._shot_count     = 0
+        self._shot_error_logged = False
         self._start_time     = None
         self._sums           = {}
         self._valid_counts   = {}
@@ -1871,6 +1882,7 @@ class CameraStationWidget(QWidget):
             self._recording    = True
             self._record_count = 0
             self._shot_count   = 0
+            self._shot_error_logged = False
             self._start_time   = datetime.now()
 
             self._sums = { "R": 0.0, "G": 0.0, "B": 0.0, "H": 0.0, "S": 0.0, "L": 0.0, "Intensity": 0.0, "Exposure": 0.0, "WB": 0.0 }
@@ -1944,10 +1956,14 @@ class CameraStationWidget(QWidget):
             shot_name = f"frame_{self._record_count:06d}_{ts.replace(':', '-').replace(' ', '_')}.png"
             shot_path = os.path.join(self._screenshot_dir, shot_name)
             try:
-                cv2.imwrite(shot_path, self._latest_frame)
+                imwrite_unicode(shot_path, self._latest_frame)
                 shot_filename = shot_name
                 self._shot_count += 1
-            except Exception: pass
+            except Exception:
+                # 每一筆都可能失敗（例如磁碟滿），只在本次記錄第一次失敗時寫 log
+                if not self._shot_error_logged:
+                    logging.error(f"[Station {self.station_id}] 記錄截圖存檔失敗：{shot_path}", exc_info=True)
+                    self._shot_error_logged = True
 
         self._csv_writer.writerow([
             ts, f"{stats['R']:.3f}", f"{stats['G']:.3f}", f"{stats['B']:.3f}",
@@ -1965,11 +1981,7 @@ class CameraStationWidget(QWidget):
             return False
         try:
             path = os.path.join(folder, f"station{self.station_id}_{ts}.png")
-            # cv2.imwrite 不支援非 ASCII 路徑，改用 imencode + tofile
-            ok, buf = cv2.imencode(".png", self._latest_frame)
-            if not ok:
-                return False
-            buf.tofile(path)
+            imwrite_unicode(path, self._latest_frame)
             return True
         except Exception:
             logging.error(f"[Station {self.station_id}] 一鍵儲存失敗", exc_info=True)
