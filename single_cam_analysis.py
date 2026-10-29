@@ -3,6 +3,10 @@ import os
 import csv
 import collections
 import numpy as np
+# MSMF backend 預設會啟用硬體轉換（HW transforms），實測每台相機光是
+# VideoCapture() 開啟就要 1.0~1.6 秒；關掉後降到 0.06~0.5 秒，讀取影格
+# 的速度不變。必須在 import cv2 之前設定才會生效。
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 import cv2
 import time
 import psutil
@@ -377,6 +381,16 @@ class ThrottledRedrawMixin:
         """標記「圖需要重畫」，實際重畫交給節流計時器。"""
         self._redraw_pending = True
 
+    def redraw_now_if_visible(self):
+        """整張圖重建後使用：分頁看得到就馬上畫，看不到就交給節流計時器等
+        切回該分頁時再畫。原本這裡是同步的 canvas.draw()，啟動時 3 站 +
+        NTU 總覽共 12 張圖全部在隱藏分頁裡先算一次（實測約 1.7 秒）。"""
+        if self.canvas.isVisible():
+            self._redraw_pending = False
+            self.canvas.draw_idle()
+        else:
+            self.request_redraw()
+
     def _flush_redraw(self):
         if not self._redraw_pending:
             return
@@ -500,7 +514,7 @@ class ChartPage(ThrottledRedrawMixin, QWidget):
             self._lines[name] = line
 
         ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A", labelcolor="white", fontsize=9, framealpha=0.85)
-        self.canvas.draw()
+        self.redraw_now_if_visible()
 
     def _toggle_pause(self):
         self._paused = not self._paused
@@ -707,7 +721,7 @@ class NTUCurvePage(ThrottledRedrawMixin, QWidget):
         ax.set_ylim(min(y_lo) - y_range * 0.12, max(y_up) + y_range * 0.12)
 
         ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A", labelcolor="white", fontsize=9, framealpha=0.85)
-        self.canvas.draw()
+        self.redraw_now_if_visible()
 
         if self._current_stats:
             self._update_dot()
@@ -855,8 +869,15 @@ class ComprehensiveAnalysisPage(ThrottledRedrawMixin, QWidget):
 
     def get_weights(self) -> dict: return self.weights.copy()
     def set_weights(self, new_weights: dict):
+        # 逐一 setValue() 時每個 spinbox 都會發出 valueChanged，觸發一次
+        # 整張圖重建；載入設定時 3 站合計會多重建 9 次。先擋住訊號，全部
+        # 設定完再統一重建一次。
         for m, val in new_weights.items():
-            if m in self.spinboxes: self.spinboxes[m].setValue(val)
+            if m in self.spinboxes:
+                sp = self.spinboxes[m]
+                sp.blockSignals(True)
+                sp.setValue(val)
+                sp.blockSignals(False)
         self._on_weight_changed()
 
     def _normalize_value(self, m: str, val: float) -> float:
@@ -931,7 +952,7 @@ class ComprehensiveAnalysisPage(ThrottledRedrawMixin, QWidget):
         ax.set_ylim(min(self.std_scores) - pad_y, max(self.std_scores) + pad_y)
 
         ax.legend(loc="upper left", facecolor="#1C1C1C", edgecolor="#3A3A3A", labelcolor="white")
-        self.canvas.draw()
+        self.redraw_now_if_visible()
 
         if self._current_stats: self.update_measurement(self._current_stats)
 
@@ -1047,9 +1068,10 @@ class CameraStationWidget(QWidget):
         self._setup_ui()
 
         QTimer.singleShot(100, self.load_config)
-        # 3 站的自動連線刻意錯開時間，避免同時以裝置編號開啟多台相機時
-        # DirectShow 底層互相干擾（實測會導致部分站讀取影像持續失敗）。
-        QTimer.singleShot(300 + (self.station_id - 1) * 1500, self.auto_connect)
+        # 3 站的自動連線稍微錯開時間；真正保證「同一時間只有一站在動相機」
+        # 的是 _auto_connect_busy 這把鎖（後到的站會每 300ms 重試），所以
+        # 這裡不需要再刻意拉長間隔，否則相機連得再快也得空等計時器到期。
+        QTimer.singleShot(300 + (self.station_id - 1) * 300, self.auto_connect)
 
     def _config_path(self) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -1604,17 +1626,14 @@ class CameraStationWidget(QWidget):
         的載入畫面、以及畫面本身都看得到「正在連相機」這段實際耗時，
         不會像之前那樣載入動畫結束後畫面卻莫名其妙又空等一段時間。
 
-        另外，scan_cameras()/open_camera() 內都會呼叫
-        QApplication.processEvents() 保持畫面回應，這會讓「其他站已經到期
-        的 auto_connect 計時器」重入插隊執行——3 站的自動連線实際上會疊在
-        一起搶著開關同一批相機，而不是預期中的依序執行。用 _auto_connect_busy
-        把整段流程（掃描＋冷卻＋開啟）序列化，避免這種情況。"""
+        另外，open_camera() 內會呼叫 QApplication.processEvents() 保持畫面
+        回應，這會讓「其他站已經到期的 auto_connect 計時器」重入插隊執行——
+        3 站的自動連線实際上會疊在一起搶著開關相機，而不是預期中的依序執行。
+        用 _auto_connect_busy 把整段開啟流程序列化，避免這種情況。"""
         # 使用者可能在自動連線計時器到期前，就自己從下拉選單把這一站連好了
-        # （站2、站3 的計時器分別排在 1.8/3.3 秒後，被 _auto_connect_busy
-        # 擋住時還會更晚）。這種情況下不但沒必要再自動連一次，還會踩到
-        # scan_cameras() 開頭那個「相機使用中，請先中斷連線再掃描」的
-        # QMessageBox——那是模態視窗，在啟動當下跳出來就等於整個 App 卡死，
-        # 正是 open_camera(silent=True) 想避免的狀況。直接視為已完成。
+        # （被 _auto_connect_busy 擋住而重試時，計時器還會更晚到期）。這種
+        # 情況下不但沒必要再自動連一次，open_camera() 對已開啟的相機還會
+        # 變成「中斷連線」，等於把使用者剛連好的相機關掉。直接視為已完成。
         if self.cam is not None and self.cam.isOpened():
             logging.info(f"[Station {self.station_id}] auto_connect() 略過（已手動連線）")
             self.camera_status_changed.emit(self.station_id, "已連線")
@@ -1638,17 +1657,16 @@ class CameraStationWidget(QWidget):
         CameraStationWidget._auto_connect_busy = True
         try:
             logging.info(f"[Station {self.station_id}] auto_connect() 開始")
-            self.image_label.setText("掃描相機中…")
-            self.camera_status_changed.emit(self.station_id, "掃描相機中…")
-            self.scan_cameras()
-            # 掃描剛結束就馬上重開同一顆相機，實測部分 UVC 相機/驅動來不及釋放
-            # 會導致讀取持續失敗——尤其是觸發這次掃描的站（通常也是最先自動
-            # 連線的站1），它要連的編號剛好也在掃描範圍內，兩次開關幾乎沒有
-            # 間隔。這裡刻意讓出一小段冷卻時間再繼續連線。
-            QTimer.singleShot(600, self._auto_connect_open)
+            self.image_label.setText("連接相機中…")
+            # 啟動時不再先 scan_cameras() 探測裝置 0~4：那會把每一台相機都
+            # 開啟/讀取/釋放一次（3 台實測約 7.6 秒），各站接著又要再重開
+            # 自己那台，等於做兩次；剛釋放就重開還得額外等一段冷卻時間。
+            # 每站要連的編號本來就固定（站 N → 裝置 N-1），直接開就好；
+            # 完整的裝置清單留給使用者手動按「掃描相機」時再探測。
+            self._auto_connect_open()
         except Exception:
-            # 鎖是在 _auto_connect_open() 的 finally 裡放掉的；只要在排程到
-            # 它之前丟出例外，那個 finally 就永遠不會執行，鎖也就永久卡住，
+            # 鎖原本是在 _auto_connect_open() 的 finally 裡放掉的；萬一在
+            # 進入它之前就丟出例外，那個 finally 不會執行，鎖會永久卡住，
             # 其他站會一路重試到上面的次數上限都連不上。這裡自己收尾。
             logging.error(f"[Station {self.station_id}] auto_connect() 發生未預期例外", exc_info=True)
             CameraStationWidget._auto_connect_busy = False
@@ -1658,27 +1676,25 @@ class CameraStationWidget(QWidget):
     def _auto_connect_open(self):
         try:
             preferred_idx = self.station_id - 1
-            target_text = f"[{preferred_idx}]"
-            logging.info(f"[Station {self.station_id}] _auto_connect_open() 開始，目標裝置=[{preferred_idx}]，"
-                         f"目前選單內容={[self.combo_cams.itemText(i) for i in range(self.combo_cams.count())]}")
+            logging.info(f"[Station {self.station_id}] _auto_connect_open() 開始，目標裝置=[{preferred_idx}]")
             self.camera_status_changed.emit(self.station_id, "連接相機中…")
-            for i in range(self.combo_cams.count()):
-                if target_text in self.combo_cams.itemText(i):
-                    self.combo_cams.setCurrentIndex(i)
-                    self.open_camera(silent=True)
-                    if self.cam is not None and self.cam.isOpened():
-                        logging.info(f"[Station {self.station_id}] 自動連線成功，裝置=[{preferred_idx}]")
-                        if not self.is_streaming:
-                            self.toggle_stream()
-                    else:
-                        logging.warning(f"[Station {self.station_id}] 自動連線失敗，裝置=[{preferred_idx}]，"
-                                         f"cam={self.cam}")
-                        self.image_label.setText(f"裝置 [{preferred_idx}] 自動連線失敗，請手動選擇相機")
-                        self.camera_status_changed.emit(self.station_id, "自動連線失敗")
-                    return
-            logging.warning(f"[Station {self.station_id}] 選單內找不到裝置 [{preferred_idx}]")
-            self.image_label.setText(f"未找到裝置 [{preferred_idx}]，請手動選擇相機")
-            self.camera_status_changed.emit(self.station_id, "未找到相機")
+            # 沒有先掃描，選單是空的；open_camera() 是從選單文字取裝置編號，
+            # 這裡直接放入目標裝置讓它去開。裝置不存在時 VideoCapture 很快
+            # 就會回報開啟失敗（實測 0.1~0.2 秒），不會拖慢啟動。
+            self.combo_cams.clear()
+            self.combo_cams.addItem(f"USB Camera [{preferred_idx}]")
+            self.open_camera(silent=True)
+            if self.cam is not None and self.cam.isOpened():
+                logging.info(f"[Station {self.station_id}] 自動連線成功，裝置=[{preferred_idx}]")
+                if not self.is_streaming:
+                    self.toggle_stream()
+            else:
+                logging.warning(f"[Station {self.station_id}] 自動連線失敗，裝置=[{preferred_idx}]，"
+                                 f"cam={self.cam}")
+                self.combo_cams.clear()
+                self.combo_cams.addItem("未找到相機")
+                self.image_label.setText(f"裝置 [{preferred_idx}] 自動連線失敗，請按「掃描相機」後手動選擇")
+                self.camera_status_changed.emit(self.station_id, "自動連線失敗")
         finally:
             # 不管成功、失敗、還是中途找不到裝置，都要把鎖放掉，讓下一站
             # 的自動連線（可能因為搶不到鎖而正在重試中）可以繼續。
