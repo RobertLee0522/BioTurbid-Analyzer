@@ -221,6 +221,10 @@ def main():
             # 不在這裡預先載入（實測可省 0.5~1.5 秒）。
             splash.set_progress(60, "載入分析模組（NumPy / SciPy）…")
             import numpy, scipy  # noqa: F401
+            # 主程式在建立 NTU 曲線時才 import scipy.interpolate（冷啟動
+            # 實測可達 1.8 秒），放在這裡先載入，耗時紀錄才會算在「載入
+            # 模組」而不是被誤算成「建立使用者介面」。
+            import scipy.interpolate  # noqa: F401
             splash.set_progress(80, "載入主程式…")
             import single_cam_analysis
             state["module"] = single_cam_analysis
@@ -233,6 +237,7 @@ def main():
             splash.set_progress(90, "建立使用者介面…")
             module = state["module"]
             window = module.MainWindow()
+            _startup_timeline.append((time.perf_counter() - _T0, "MainWindow() 建立完成"))
             state["window"] = window
             # 上面關掉了 quitOnLastWindowClosed，改成明確控制：真正關閉主視窗
             # （使用者按右上角 X）時才結束整個 App。WA_DeleteOnClose 讓
@@ -242,7 +247,13 @@ def main():
             # 視窗本身這時就可以顯示了（建立 UI 不需要等相機連線）。相機連線
             # 是否成功不影響介面能不能開啟，兩者分開處理。
             window.show()
-            QTimer.singleShot(50, step_wait_cameras)
+            _startup_timeline.append((time.perf_counter() - _T0, "主視窗 show() 完成"))
+            # 必須在回到事件迴圈「之前」就訂閱各站的連線狀態：各站的
+            # auto_connect 計時器（300ms 起跳）在建立介面期間早就到期了，
+            # 一回到事件迴圈就會先執行。若這裡再用 singleShot 延後訂閱，
+            # 很快完成的站（例如沒接相機、0.2 秒就失敗）會在訂閱前就送出
+            # 終局狀態，載入畫面收不到，只能白等 20 秒逾時。
+            step_wait_cameras()
         except Exception:
             fatal("建立使用者介面", traceback.format_exc())
 

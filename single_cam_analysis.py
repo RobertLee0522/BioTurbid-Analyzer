@@ -869,8 +869,15 @@ class ComprehensiveAnalysisPage(ThrottledRedrawMixin, QWidget):
 
     def get_weights(self) -> dict: return self.weights.copy()
     def set_weights(self, new_weights: dict):
+        # 逐一 setValue() 時每個 spinbox 都會發出 valueChanged，觸發一次
+        # 整張圖重建；載入設定時 3 站合計會多重建 9 次。先擋住訊號，全部
+        # 設定完再統一重建一次。
         for m, val in new_weights.items():
-            if m in self.spinboxes: self.spinboxes[m].setValue(val)
+            if m in self.spinboxes:
+                sp = self.spinboxes[m]
+                sp.blockSignals(True)
+                sp.setValue(val)
+                sp.blockSignals(False)
         self._on_weight_changed()
 
     def _normalize_value(self, m: str, val: float) -> float:
