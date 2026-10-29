@@ -31,10 +31,10 @@ from PyQt5.QtWidgets import (
     QGridLayout, QFrame, QComboBox, QLineEdit, QButtonGroup, QRadioButton,
     QCheckBox, QTabWidget, QSizePolicy, QScrollArea, QTableWidget,
     QTableWidgetItem, QHeaderView, QDoubleSpinBox, QFileDialog, QDialog,
-    QAbstractSpinBox
+    QAbstractSpinBox, QMenu
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint
-from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QRect, QPoint, QUrl
+from PyQt5.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush, QDesktopServices
 
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -2289,13 +2289,21 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self.btn_record_all)
         self._refresh_record_all_button()
 
+        # 訊息裡有儲存位置時才出現：點了用檔案總管開啟該資料夾
+        self.btn_open_dir = QPushButton("📂 開啟資料夾")
+        self.btn_open_dir.setStyleSheet("background-color: #2A2A2A; color: #E0E0E0; border: 1px solid #555; padding: 4px 10px;")
+        self.btn_open_dir.clicked.connect(self._open_status_dir)
+        self.btn_open_dir.hide()
+        self.statusBar().addWidget(self.btn_open_dir)
+        self._open_dirs = []  # [(選單文字, 路徑), ...]
+
         # 狀態列的 showMessage() 會暫時蓋掉左邊的按鈕，改用自己的訊息標籤
         self.lbl_status_msg = QLabel()
         self.lbl_status_msg.setStyleSheet("color: #90CAF9; padding-left: 10px;")
         self.lbl_status_msg.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.statusBar().addWidget(self.lbl_status_msg, 1)
         self._status_msg_timer = QTimer(self, singleShot=True)
-        self._status_msg_timer.timeout.connect(self.lbl_status_msg.clear)
+        self._status_msg_timer.timeout.connect(lambda: self._show_status(""))
 
         # ── 共用 CPU/RAM 狀態列（避免 3 站各自重複讀取） ──
         self.lbl_cpu = QLabel("CPU: --%")
@@ -2329,13 +2337,14 @@ class MainWindow(QMainWindow):
             msg = f"已儲存 站{'、'.join(map(str, saved))} → {folder}"
             if missed:
                 msg += f"（站{'、'.join(map(str, missed))} 無影像，略過）"
+            self._show_status(msg, tooltip=folder, open_dirs=[("", folder)])
         else:
             msg = "沒有任何站台有影像可儲存"
             try:
                 os.rmdir(folder)
             except OSError:
                 pass
-        self._show_status(msg)
+            self._show_status(msg)
         logging.info(f"[一鍵儲存] {msg}")
 
     def toggle_record_all(self):
@@ -2345,7 +2354,8 @@ class MainWindow(QMainWindow):
             for s in recording:
                 s._stop_recording()
             self._show_status("已停止記錄，檔案位置 — " + self._session_dirs_text(recording),
-                              tooltip=self._session_dirs_text(recording, "\n"))
+                              tooltip=self._session_dirs_text(recording, "\n"),
+                              open_dirs=self._session_open_dirs(recording))
         else:
             streaming = [s for s in self.stations if s.is_streaming]
             for s in streaming:
@@ -2353,8 +2363,9 @@ class MainWindow(QMainWindow):
             started = [s for s in streaming if s._recording]
             if started:
                 # 記錄期間一直顯示儲存位置（不自動消失），停止記錄時才換掉
-                self._show_status("記錄中，儲存位置 — " + self._session_dirs_text(started), ms=0,
-                                  tooltip=self._session_dirs_text(started, "\n"))
+                self._show_status("記錄中，儲存位置 — " + self._session_dirs_text(started),
+                                  tooltip=self._session_dirs_text(started, "\n"),
+                                  open_dirs=self._session_open_dirs(started))
             else:
                 self._show_status("沒有任何站台正在讀取影像，無法記錄")
         self._refresh_record_all_button()
@@ -2369,14 +2380,47 @@ class MainWindow(QMainWindow):
             return f"{roots.pop()}（站{ids} 各自在 stationN 子資料夾）"
         return sep.join(f"站{s.station_id}：{s._session_dir}" for s in stations)
 
-    def _show_status(self, msg: str, ms: int = 8000, tooltip: str = ""):
-        """ms=0 表示一直顯示，直到下一則訊息取代。路徑太長被截斷時，滑鼠停在
-        訊息上可從 tooltip 看完整內容；文字也可以用滑鼠選取複製。"""
+    @staticmethod
+    def _session_open_dirs(stations):
+        """「開啟資料夾」要開哪裡：只有一站 → 該站這次記錄的資料夾；多站存在
+        同一個儲存路徑 → 開共同路徑（裡面就是 stationN 子資料夾）；各站路徑
+        不同 → 逐站列成選單。"""
+        if len(stations) == 1:
+            return [("", stations[0]._session_dir)]
+        roots = {os.path.dirname(os.path.dirname(s._session_dir)) for s in stations}
+        if len(roots) == 1:
+            return [("", roots.pop())]
+        return [(f"站{s.station_id}：{s._session_dir}", s._session_dir) for s in stations]
+
+    def _show_status(self, msg: str, ms: int = 8000, tooltip: str = "", open_dirs=None):
+        """在狀態列顯示訊息。帶有 open_dirs（儲存位置）的訊息會一直顯示並出現
+        「📂 開啟資料夾」，直到下一則訊息取代；其餘訊息 ms 毫秒後消失。
+        路徑太長被截斷時，滑鼠停在訊息上可從 tooltip 看完整內容；文字也可以用滑鼠選取複製。"""
         self.lbl_status_msg.setText(msg)
         self.lbl_status_msg.setToolTip(tooltip)
+        self._open_dirs = open_dirs or []
+        self.btn_open_dir.setVisible(bool(self._open_dirs))
+        if len(self._open_dirs) > 1:
+            menu = QMenu(self.btn_open_dir)
+            for label, path in self._open_dirs:
+                menu.addAction(label, lambda p=path: self._open_dir(p))
+            self.btn_open_dir.setMenu(menu)
+        else:
+            self.btn_open_dir.setMenu(None)
         self._status_msg_timer.stop()
-        if ms > 0:
+        if ms > 0 and msg and not self._open_dirs:
             self._status_msg_timer.start(ms)
+
+    def _open_status_dir(self):
+        # 多個資料夾時按鈕帶有選單，點擊會直接展開選單，不會走到這裡
+        if len(self._open_dirs) == 1:
+            self._open_dir(self._open_dirs[0][1])
+
+    def _open_dir(self, path: str):
+        if not os.path.isdir(path):
+            QMessageBox.warning(self, "找不到資料夾", f"資料夾不存在（可能已被移動或刪除）：\n{path}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _refresh_record_all_button(self):
         recording = any(s._recording for s in self.stations)
