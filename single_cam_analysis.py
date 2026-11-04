@@ -1212,6 +1212,13 @@ class CameraStationWidget(QWidget):
         self.edit_filename.setStyleSheet("font-size: 14px; padding: 3px;")
         fn_row.addWidget(self.edit_filename, 1)
         root_layout.addLayout(fn_row)
+        # 檔名改完自動存檔（只動 filename_prefix，其他參數仍要按「💾 參數保留」）。
+        # 連續打字用計時器合併，停 0.5 秒才寫；textEdited 只在使用者輸入時觸發，
+        # load_config() 的 setText() 不會又寫回去。
+        self._filename_save_timer = QTimer(self, singleShot=True, interval=500)
+        self._filename_save_timer.timeout.connect(self._save_filename_prefix)
+        self.edit_filename.textEdited.connect(lambda _t: self._filename_save_timer.start())
+        self.edit_filename.editingFinished.connect(self._save_filename_prefix)
 
         self._on_mode_change(True)
         self._update_conn_badge()
@@ -2109,6 +2116,7 @@ class CameraStationWidget(QWidget):
 
     def shutdown_station(self):
         """由 MainWindow.closeEvent 呼叫，關閉整個視窗時逐站清理。"""
+        if self._filename_save_timer.isActive(): self._save_filename_prefix()
         if self._recording: self._stop_recording()
         if self.is_streaming and self.stream_thread: self.stream_thread.stop()
         if self.cam: self.cam.release()
@@ -2165,6 +2173,27 @@ class CameraStationWidget(QWidget):
             self._update_roi_mode_label()
 
         except Exception as e: logging.warning(f"載入設定檔失敗: {e}")
+
+    def _save_filename_prefix(self):
+        """只把檔名前綴寫進設定檔，其他欄位保留檔案裡原本的值。"""
+        self._filename_save_timer.stop()
+        config_path = self._config_path()
+        conf = {}
+        if os.path.exists(config_path):
+            try:
+                with open(config_path, "r", encoding="utf-8") as f: conf = json.load(f)
+            except Exception:
+                # 讀不懂就不寫，避免把其他參數蓋掉
+                logging.error(f"[Station {self.station_id}] 讀取 {config_path} 失敗，檔名前綴未自動儲存", exc_info=True)
+                return
+        prefix = self.edit_filename.text()
+        if conf.get("filename_prefix") == prefix: return
+        conf["filename_prefix"] = prefix
+        try:
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(conf, f, indent=4, ensure_ascii=False)
+        except Exception:
+            logging.error(f"[Station {self.station_id}] 檔名前綴自動儲存失敗", exc_info=True)
 
     def save_config(self):
         config_path = self._config_path()
