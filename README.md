@@ -61,7 +61,7 @@ Windows 桌面捷徑可用 `<venv>\Scripts\pythonw.exe launcher.py` 啟動（不
 *   `NTUstandard.py`：核心運算邏輯、標準資料庫 (`STANDARD_DB`) 與比對演算法。
 *   `wbc_curve_editor.py`：WBC 標準曲線互動編輯器，讀取量測資料夾、刪除離群點後匯出 `STANDARD_DB`。
 *   `generate_standard_db.py`：命令列工具，從量測資料夾的 `_summary.txt` 產生 `STANDARD_DB`。
-*   `default_station1.json` ~ `default_station3.json`：各站的參數存檔（曝光、白平衡、FPS、ROI、權重、儲存路徑等），按「💾 參數保留」時寫入。
+*   `default_station1.json` ~ `default_station3.json`：各站的參數存檔（曝光、白平衡、FPS、ROI、權重、儲存路徑等），檔名前綴改完會自動寫入，其他參數按「💾 參數保留」時寫入。
 *   `default.json`：舊版單站設定檔（3 站版改用上面各站的設定檔）。
 *   `raw_points.json`：`wbc_curve_editor.py` 的資料快取。
 *   `assets/`：程式圖示 `app_icon.ico` 與產生圖示的 `make_icon.py`。
@@ -74,8 +74,8 @@ Windows 桌面捷徑可用 `<venv>\Scripts\pythonw.exe launcher.py` 啟動（不
 
 主視窗分成兩個分頁，底部狀態列則放三站共用的操作：
 
-1.  **📷 即時監看**：三站並排，每站一欄，顯示連線狀態、即時畫面、曝光／白平衡調整，以及光強與預測 WBC。在畫面上拖曳可框選 ROI。
-2.  **⚙ 各站設定**：點各站右上角的「⚙ 設定」開啟，包含相機連線與解析度、即時影像統計、目標 FPS、NTU 比對標準、ROI 設定與數值記錄（儲存路徑、檔名前綴、截圖）。
+1.  **📷 即時監看**：三站並排，每站一欄，顯示連線狀態、即時畫面、曝光／白平衡調整，光強與預測 WBC，最下方是可直接修改的檔名前綴（改完自動保存，記錄中為唯讀）。在畫面上拖曳可框選 ROI。
+2.  **⚙ 各站設定**：點各站右上角的「⚙ 設定」開啟，包含相機連線與解析度、即時影像統計、目標 FPS、NTU 比對標準、ROI 設定與數值記錄（儲存路徑、截圖）。
 3.  **📈 分析圖表**：
     *   **NTU 總覽（3站同步）**：三站的 NTU 標準曲線與即時量測點並排比較。
     *   **站台 1～3**：每站各有「綜合預測分析」（自訂權重）、「單一 NTU 曲線」與「即時折線圖」。
