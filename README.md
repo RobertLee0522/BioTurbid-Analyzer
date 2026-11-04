@@ -1,6 +1,3 @@
-### 📄 產生的原始碼：
-
-```markdown
 # 🧬 BioTurbid Analyzer 
 
 > **基於計算機視覺的即時濁度分析與感染程度分級系統**
@@ -23,7 +20,8 @@ BioTurbid Analyzer 是一款整合了即時影像處理與數據分析的專業�
 *   **📈 NTU 標準曲線對比**：內建標準儲存庫，支援三次樣條插值比對量測值。
 *   **⚖️ 自定義權重分析**：可針對不同實驗環境，調整各指標對預測結果的權重。
 *   **🔴 分級警報系統**：色彩直觀顯示判定結果（綠色/黃色/紅色）。
-*   **💾 自動紀錄與紀錄**：支援將量測數據與平均值導出為 `.txt` 檔案。
+*   **💾 自動紀錄**：量測數據逐筆寫入 `.csv`，結束時產生平均值 `_summary.txt`，並可依設定同時儲存截圖。
+*   **🖥 三站同時監測**：最多 3 台相機並排顯示，各站獨立設定、記錄，也可一鍵同時儲存／記錄。
 
 ---
 
@@ -41,32 +39,66 @@ BioTurbid Analyzer 是一款整合了即時影像處理與數據分析的專業�
 ### 1. 安裝依賴項目
 
 ```bash
-pip install numpy opencv-python PyQt5 matplotlib scipy psutil
+pip install -r requirements.txt
 ```
 
 ### 2. 執行程式
 
 ```bash
-python single_cam_analysis.py
+python launcher.py
 ```
+
+`launcher.py` 會先顯示啟動畫面，載入模組並等待各站相機連線完成後再進入主視窗（主視窗預設最大化）。也可以直接執行 `python single_cam_analysis.py`，略過啟動畫面。
+
+Windows 桌面捷徑可用 `<venv>\Scripts\pythonw.exe launcher.py` 啟動（不顯示主控台視窗）。
 
 ---
 
 ## 📂 專案結構
 
-*   `single_cam_analysis.py`：主程式與 PyQt5 GUI 介面。
-*   `NTUstandard.py`：核心運算邏輯、標準資料庫與比對演算法。
-*   `default.json`：系統配置與 ROI 設定存檔。
-*   `result/`：(自動產生) 用於存放數據報告與分析日誌。
+*   `launcher.py`：啟動器，顯示啟動畫面並載入主程式。
+*   `single_cam_analysis.py`：主程式與 PyQt5 GUI 介面（3 站並排）。
+*   `NTUstandard.py`：核心運算邏輯、標準資料庫 (`STANDARD_DB`) 與比對演算法。
+*   `wbc_curve_editor.py`：WBC 標準曲線互動編輯器，讀取量測資料夾、刪除離群點後匯出 `STANDARD_DB`。
+*   `generate_standard_db.py`：命令列工具，從量測資料夾的 `_summary.txt` 產生 `STANDARD_DB`。
+*   `default_station1.json` ~ `default_station3.json`：各站的參數存檔（曝光、白平衡、FPS、ROI、權重、儲存路徑等），檔名前綴改完會自動寫入，其他參數按「💾 參數保留」時寫入。
+*   `default.json`：舊版單站設定檔（3 站版改用上面各站的設定檔）。
+*   `raw_points.json`：`wbc_curve_editor.py` 的資料快取。
+*   `assets/`：程式圖示 `app_icon.ico` 與產生圖示的 `make_icon.py`。
+*   `result/`：(自動產生) 記錄資料預設存放位置，依站台分為 `station1/`～`station3/` 子資料夾；「一鍵儲存」的畫面則存到 `snapshots/`。
+*   `camera_debug.log`：(自動產生) 相機連線與啟動耗時紀錄，排查問題用。
 
 ---
 
 ## 🖥 介面概覽
 
-1.  **取像控制區**：啟動相機、調整解析度與曝光。
-2.  **儀表板**：顯示當前各頻道之平均數值。
-3.  **趨勢圖 (Real-time Chart)**：監控數值變動趨勢。
-4.  **曲線分析 (NTU Curve)**：觀察量測點在標準曲線上的位置。
-5.  **綜合預測**：自定義權重的進階分析功能。
+主視窗分成兩個分頁，底部狀態列則放三站共用的操作：
+
+1.  **📷 即時監看**：三站並排，每站一欄，顯示連線狀態、即時畫面、曝光／白平衡調整，光強與預測 WBC，最下方是可直接修改的檔名前綴（改完自動保存，記錄中為唯讀）。在畫面上拖曳可框選 ROI。
+2.  **⚙ 各站設定**：點各站右上角的「⚙ 設定」開啟，包含相機連線與解析度、即時影像統計、目標 FPS、NTU 比對標準、ROI 設定與數值記錄（儲存路徑、截圖）。
+3.  **📈 分析圖表**：
+    *   **NTU 總覽（3站同步）**：三站的 NTU 標準曲線與即時量測點並排比較。
+    *   **站台 1～3**：每站各有「綜合預測分析」（自訂權重）、「單一 NTU 曲線」與「即時折線圖」。
+4.  **狀態列**：「📸 一鍵儲存（3站）」、「▶ 全部開始記錄」、儲存位置與「📂 開啟資料夾」，以及 CPU / RAM 使用率。
+
+### 截圖
+
+> 以下截圖是在未連接相機的環境下擷取，所以影像區顯示「自動連線失敗」，圖表上也沒有即時量測點。
+
+**即時監看（3站並排）**
+
+![即時監看（3站並排）](screenshots/1_live_monitor_3stations.png)
+
+**站台設定**
+
+<img src="screenshots/4_station_settings.png" alt="站台設定" width="360">
+
+**NTU 總覽（3站同步）**
+
+![NTU 總覽（3站同步）](screenshots/2_ntu_overview.png)
+
+**站台 1 綜合預測分析**
+
+![站台 1 綜合預測分析](screenshots/3_station1_charts.png)
 
 ---
