@@ -8,6 +8,10 @@ import numpy as np
 # 的速度不變。必須在 import cv2 之前設定才會生效。
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 import cv2
+# 色溫屬性：MSMF backend 不認 CAP_PROP_WB_TEMPERATURE / CAP_PROP_AUTO_WB（set 直接
+# 回傳 False、get 回傳 -1），只認 CAP_PROP_TEMPERATURE，而且寫入時就會同時切成手動
+# 白平衡。其他平台（V4L2）則是 CAP_PROP_WB_TEMPERATURE。
+WB_PROP = cv2.CAP_PROP_TEMPERATURE if sys.platform == 'win32' else cv2.CAP_PROP_WB_TEMPERATURE
 import time
 import psutil
 import logging
@@ -191,7 +195,7 @@ class CameraThread(QThread):
             # 因此改成每秒讀一次、其餘時間沿用上次的值。
             if t0 - self._prop_read_ts >= 1.0:
                 self._exp_val = self.cam.get(cv2.CAP_PROP_EXPOSURE)
-                self._wb_val  = self.cam.get(cv2.CAP_PROP_WB_TEMPERATURE)
+                self._wb_val  = self.cam.get(WB_PROP)
                 self._prop_read_ts = t0
             exp_val = self._exp_val
             wb_val  = self._wb_val
@@ -1199,6 +1203,23 @@ class CameraStationWidget(QWidget):
         readout.addWidget(self.lbl_pred_brief)
         root_layout.addLayout(readout)
 
+        # 檔名前綴放在監看欄最下方，三站一眼看得到、直接改，不用逐站開 ⚙ 設定
+        fn_row = QHBoxLayout()
+        fn_row.addWidget(QLabel("檔名"))
+        self.edit_filename = QLineEdit("measurement")
+        self.edit_filename.setPlaceholderText("measurement")
+        self.edit_filename.setToolTip("記錄檔名前綴，開始記錄時套用（檔名 = 前綴_日期_時間）")
+        self.edit_filename.setStyleSheet("font-size: 14px; padding: 3px;")
+        fn_row.addWidget(self.edit_filename, 1)
+        root_layout.addLayout(fn_row)
+        # 檔名改完自動存檔（只動 filename_prefix，其他參數仍要按「💾 參數保留」）。
+        # 連續打字用計時器合併，停 0.5 秒才寫；textEdited 只在使用者輸入時觸發，
+        # load_config() 的 setText() 不會又寫回去。
+        self._filename_save_timer = QTimer(self, singleShot=True, interval=500)
+        self._filename_save_timer.timeout.connect(self._save_filename_prefix)
+        self.edit_filename.textEdited.connect(lambda _t: self._filename_save_timer.start())
+        self.edit_filename.editingFinished.connect(self._save_filename_prefix)
+
         self._on_mode_change(True)
         self._update_conn_badge()
 
@@ -1429,11 +1450,9 @@ class CameraStationWidget(QWidget):
         path_row.addWidget(self.btn_browse)
         lay.addLayout(path_row)
 
-        fn_row = QHBoxLayout()
-        fn_row.addWidget(QLabel("檔名前綴:"))
-        self.edit_filename = QLineEdit("measurement")
-        fn_row.addWidget(self.edit_filename)
-        lay.addLayout(fn_row)
+        lbl_fn_hint = QLabel("檔名前綴：在監看畫面各站最下方直接修改")
+        lbl_fn_hint.setStyleSheet("color: #888; font-size: 12px;")
+        lay.addWidget(lbl_fn_hint)
 
         shot_row = QHBoxLayout()
         self.chk_screenshot = QCheckBox("同時儲存截圖")
@@ -1627,11 +1646,9 @@ class CameraStationWidget(QWidget):
         # 若在「自動曝光/白平衡還開著」時就先讀好幾張畫面，之後才切手動模式，
         # 切換當下的色彩/曝光會劇烈跳動（實測甚至出現負片般的畫面），
         # 所以務必先設定好手動模式，再進行下面的讀取驗證。
-        # 注意：CAP_PROP_AUTO_EXPOSURE 手動模式的數值在 DSHOW 底下是慣用的
-        # 0.25，換成 MSMF backend 後改用較通用的 0（許多驅動下 0=手動、1=自動）。
-        self.cam.set(cv2.CAP_PROP_AUTO_WB, 0)
-        if sys.platform == 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0)
-        else: self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
+        # 直接寫入介面上的曝光/色溫值就會切成手動（MSMF 的細節見 set_exposure()）。
+        self.set_exposure()
+        self.set_white_balance()
         self.cam.set(cv2.CAP_PROP_AUTOFOCUS, 0)
 
         # 開啟成功不代表真的能讀到畫面（DirectShow/MSMF 有時仍會回報已開啟但
@@ -1822,14 +1839,20 @@ class CameraStationWidget(QWidget):
 
     def set_exposure(self):
         if self.cam:
-            if sys.platform == 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0)
-            else: self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
+            # MSMF 沒有獨立的「自動曝光開關」：set(CAP_PROP_AUTO_EXPOSURE, v) 實際上
+            # 是把曝光「數值」寫成 v。原本每次調曝光都先寫 0（= 2^0 秒，最亮），
+            # 畫面會瞬間過曝、色彩跟著跳一下，才換成真正的值。CAP_PROP_EXPOSURE
+            # 本身就以手動模式寫入，所以 Windows 下只寫數值。
+            if sys.platform != 'win32': self.cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1.0)
             self.cam.set(cv2.CAP_PROP_EXPOSURE, float(self.spin_exposure.value()))
 
     def set_white_balance(self):
         if self.cam:
-            self.cam.set(cv2.CAP_PROP_AUTO_WB, 0)
-            self.cam.set(cv2.CAP_PROP_WB_TEMPERATURE, float(self.spin_wb.value()))
+            # Windows 寫 CAP_PROP_TEMPERATURE 就會切成手動白平衡（見 WB_PROP）。
+            # 原本寫的 AUTO_WB / WB_TEMPERATURE 在 MSMF 下都沒有作用，相機一直是
+            # 自動白平衡，曝光一改變色溫就跟著重新收斂。
+            if sys.platform != 'win32': self.cam.set(cv2.CAP_PROP_AUTO_WB, 0)
+            self.cam.set(WB_PROP, float(self.spin_wb.value()))
 
     def set_fps(self):
         if self.cam:
@@ -1889,6 +1912,8 @@ class CameraStationWidget(QWidget):
             self._valid_counts = {k: 0 for k in self._sums.keys()}
 
             self.btn_record.setText("■ 停止記錄")
+            self.edit_filename.setReadOnly(True)
+            self.edit_filename.setStyleSheet("font-size: 14px; padding: 3px; color: #888;")
             self.btn_record.setStyleSheet("background-color: #B71C1C; color: white; font-weight: bold; padding: 6px;")
             self.lbl_rec_badge.setText("● 記錄中 0 筆")
             self.lbl_rec_badge.setToolTip(f"儲存位置：{self._session_dir}")
@@ -1936,6 +1961,8 @@ class CameraStationWidget(QWidget):
         self.btn_record.setText("▶ 開始記錄")
         self.btn_record.setStyleSheet("background-color: #1B5E20; color: white; font-weight: bold; padding: 6px;")
         self.lbl_record_status.setText("● 已停止記錄")
+        self.edit_filename.setReadOnly(False)
+        self.edit_filename.setStyleSheet("font-size: 14px; padding: 3px;")
         self.lbl_rec_badge.setText("")
 
     def _write_record(self, stats: dict):
@@ -2089,6 +2116,7 @@ class CameraStationWidget(QWidget):
 
     def shutdown_station(self):
         """由 MainWindow.closeEvent 呼叫，關閉整個視窗時逐站清理。"""
+        if self._filename_save_timer.isActive(): self._save_filename_prefix()
         if self._recording: self._stop_recording()
         if self.is_streaming and self.stream_thread: self.stream_thread.stop()
         if self.cam: self.cam.release()
@@ -2145,6 +2173,27 @@ class CameraStationWidget(QWidget):
             self._update_roi_mode_label()
 
         except Exception as e: logging.warning(f"載入設定檔失敗: {e}")
+
+    def _save_filename_prefix(self):
+        """只把檔名前綴寫進設定檔，其他欄位保留檔案裡原本的值。"""
+        self._filename_save_timer.stop()
+        config_path = self._config_path()
+        conf = {}
+        if os.path.exists(config_path):
+            try:
+                with open(config_path, "r", encoding="utf-8") as f: conf = json.load(f)
+            except Exception:
+                # 讀不懂就不寫，避免把其他參數蓋掉
+                logging.error(f"[Station {self.station_id}] 讀取 {config_path} 失敗，檔名前綴未自動儲存", exc_info=True)
+                return
+        prefix = self.edit_filename.text()
+        if conf.get("filename_prefix") == prefix: return
+        conf["filename_prefix"] = prefix
+        try:
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(conf, f, indent=4, ensure_ascii=False)
+        except Exception:
+            logging.error(f"[Station {self.station_id}] 檔名前綴自動儲存失敗", exc_info=True)
 
     def save_config(self):
         config_path = self._config_path()
