@@ -3,7 +3,7 @@
 > **基於計算機視覺的即時濁度分析與感染程度分級系統**
 
 [![Python Version](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## 📖 專案簡介
 
@@ -59,8 +59,8 @@ Windows 桌面捷徑可用 `<venv>\Scripts\pythonw.exe launcher.py` 啟動（不
 *   `launcher.py`：啟動器，顯示啟動畫面並載入主程式。
 *   `single_cam_analysis.py`：主程式與 PyQt5 GUI 介面（3 站並排）。
 *   `NTUstandard.py`：核心運算邏輯、標準資料庫 (`STANDARD_DB`) 與比對演算法。
-*   `wbc_curve_editor.py`：WBC 標準曲線互動編輯器，讀取量測資料夾、刪除離群點後匯出 `STANDARD_DB`。
-*   `generate_standard_db.py`：命令列工具，從量測資料夾的 `_summary.txt` 產生 `STANDARD_DB`。
+*   `wbc_curve_editor.py`：WBC 標準曲線互動編輯器，讀取量測資料夾、刪除離群點後匯出 `STANDARD_DB`。資料夾可用 `python wbc_curve_editor.py <量測資料夾>` 指定，沒指定時會跳出視窗選擇，並記在本機的 `data_dir.json`。
+*   `generate_standard_db.py`：命令列工具，從量測資料夾的 `_summary.txt` 產生 `STANDARD_DB`：`python generate_standard_db.py <量測資料夾>`。
 *   `default_station1.json` ~ `default_station3.json`：各站的參數存檔（曝光、白平衡、FPS、ROI、權重、儲存路徑等），檔名前綴改完會自動寫入，其他參數按「💾 參數保留」時寫入。
 *   `default.json`：舊版單站設定檔（3 站版改用上面各站的設定檔）。
 *   `raw_points.json`：`wbc_curve_editor.py` 的資料快取。

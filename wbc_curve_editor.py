@@ -249,9 +249,10 @@ class ModelEngine:
 
 # ─────────────────────────── 常數 ────────────────────────────────
 METRICS = ["Intensity", "Luminance", "R", "G", "B", "H", "S"]
-DATA_DIR   = Path(r"C:\Users\54-0461100-01\Downloads\drive-download-20260512T030445Z-3-001")
 CACHE_FILE       = Path(__file__).parent / "raw_points.json"
 ROI_HISTORY_FILE = Path(__file__).parent / "roi_history.json"
+# 本機記住上次選的量測資料夾（列在 .gitignore，路徑不會進版控）
+DATA_DIR_FILE    = Path(__file__).parent / "data_dir.json"
 
 METRIC_COLORS = {
     "Intensity": "#CC2222",
@@ -346,8 +347,42 @@ def scan_folder(data_dir: Path, progress_cb=None):
     return samples
 
 
+def _load_saved_data_dir():
+    try:
+        p = Path(json.loads(DATA_DIR_FILE.read_text(encoding="utf-8"))["data_dir"])
+    except Exception:
+        return None
+    return p if p.is_dir() else None
+
+
+# 量測資料夾：命令列參數（python wbc_curve_editor.py <資料夾>）> 上次選的 > 需要時跳視窗選
+DATA_DIR = _load_saved_data_dir()
+
+
+def choose_data_dir(parent=None):
+    """跳出視窗讓使用者選量測資料夾並記住；取消回傳 None。"""
+    global DATA_DIR
+    start = str(DATA_DIR) if DATA_DIR else str(Path.home())
+    path = QFileDialog.getExistingDirectory(parent, "選擇量測資料夾", start)
+    if not path:
+        return None
+    DATA_DIR = Path(path)
+    try:
+        DATA_DIR_FILE.write_text(json.dumps({"data_dir": path}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return DATA_DIR
+
+
+def require_data_dir(parent=None):
+    """需要量測資料夾的操作呼叫：已指定就直接用，否則請使用者選；取消回傳 None。"""
+    return DATA_DIR if DATA_DIR is not None else choose_data_dir(parent)
+
+
 def get_representative_png(folder_name: str):
-    """回傳資料夾中間那張 frame PNG，找不到回傳 None。"""
+    """回傳資料夾中間那張 frame PNG，找不到（或還沒指定資料夾）回傳 None。"""
+    if DATA_DIR is None:
+        return None
     folder = DATA_DIR / folder_name
     pngs = sorted(folder.glob("frame_*.png"))
     return pngs[len(pngs) // 2] if pngs else None
@@ -3258,6 +3293,8 @@ class CurveEditorWindow(QMainWindow):
         self._refresh()
 
     def _reload_data(self):
+        if choose_data_dir(self) is None:
+            return
         scan_dlg = ScanProgressDialog(DATA_DIR, self)
         scan_dlg.run()
         scan_dlg.exec_()
@@ -3286,6 +3323,8 @@ class CurveEditorWindow(QMainWindow):
             QMessageBox.warning(self, "警告", "目前沒有任何資料點。")
             return
 
+        if require_data_dir(self) is None:
+            return
         dlg = RemeasureDialog(self.points, self)
         if dlg.exec_() == QDialog.Accepted:
             results = dlg.get_results()
@@ -3632,7 +3671,10 @@ class ScanProgressDialog(QDialog):
 
 # ─────────────────────────── Entry Point ─────────────────────────
 def main():
+    global DATA_DIR
     app = QApplication(sys.argv)
+    if len(sys.argv) > 1:
+        DATA_DIR = Path(sys.argv[1])
     app.setStyle("Fusion")
 
     from PyQt5.QtGui import QPalette
@@ -3651,6 +3693,8 @@ def main():
     points = load_cache()
 
     if not points:
+        if require_data_dir() is None:
+            sys.exit(0)
         scan_dlg = ScanProgressDialog(DATA_DIR)
         scan_dlg.run()
         scan_dlg.exec_()

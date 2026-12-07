@@ -85,8 +85,10 @@ def average_by_wbc(pairs: list) -> dict:
 
 
 def generate_db():
-    default_dir = Path(r"C:\Users\54-0461100-01\Downloads\drive-download-20260512T030445Z-3-001")
-    data_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else default_dir
+    if len(sys.argv) < 2:
+        print("用法：python generate_standard_db.py <量測資料夾>")
+        return
+    data_dir = Path(sys.argv[1])
 
     if not data_dir.exists():
         print(f"[錯誤] 找不到資料夾：{data_dir}")
